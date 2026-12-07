@@ -20,7 +20,7 @@ if (argv.includes('--login')) {
     fs.writeFileSync(path.join(dir, 'oauth_creds.json'), JSON.stringify({ access_token: 'mock', refresh_token: 'mock' }));
     fs.writeFileSync(path.join(dir, 'google_accounts.json'), JSON.stringify({ active: 'user@example.com', old: [] }));
     process.stdout.write('\nготово\n');
-    process.exit(0);
+    setInterval(() => {}, 1000); // как настоящий TUI: висит, пока мост не закроет
   });
   return;
 }

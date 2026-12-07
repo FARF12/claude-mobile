@@ -286,6 +286,16 @@ const stripAnsi = (t) => String(t).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').re
 
 // вход через Google: Gemini CLI пускает только в «настоящем» терминале, поэтому — через script (pty)
 let gLogin = null;
+function geminiCredsTime() {
+  let t = 0;
+  try {
+    for (const f of fs.readdirSync(GEM_DIR)) {
+      if (!/oauth_creds|credential|keychain/i.test(f)) continue;
+      try { t = Math.max(t, fs.statSync(path.join(GEM_DIR, f)).mtimeMs); } catch {}
+    }
+  } catch {}
+  return t;
+}
 function loginPublic(L) { return L ? { state: L.state, url: L.url, error: L.error || '' } : { state: 'idle', url: '' }; }
 function startGeminiLogin() {
   if (gLogin && !gLogin.done) return gLogin;
@@ -298,10 +308,19 @@ function startGeminiLogin() {
   else {
     const script = which('script');
     if (!script) throw new Error('нет команды script (util-linux) — без неё вход не сделать');
-    const cmd = `${shq(bin)} -p ${shq('Ответь одним словом: готово')} -o text --skip-trust`;
-    proc = spawn(script, ['-q', '-e', '-c', cmd, '/dev/null'], { cwd: HOME, env });
+    const cmd = `stty cols 200 rows 50 2>/dev/null; exec ${shq(bin)} --skip-trust`;
+    proc = spawn(script, ['-q', '-e', '-c', cmd, '/dev/null'], { cwd: HOME, env: { ...env, TERM: 'xterm-256color', COLUMNS: '200', LINES: '50' } });
   }
-  const L = gLogin = { proc, url: '', state: 'starting', out: '', yn: false, done: false };
+  const L = gLogin = { proc, url: '', state: 'starting', out: '', yn: false, done: false, t0: geminiCredsTime(), fresh: false };
+  // интерактивный Gemini после входа не выходит сам — ждём свежий файл входа и закрываем его
+  const poll = setInterval(() => {
+    if (L.done) return clearInterval(poll);
+    if (geminiCredsTime() > L.t0) {
+      L.fresh = true;
+      clearInterval(poll);
+      setTimeout(() => { try { proc.kill('SIGTERM'); } catch {} setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 3000); }, 1500);
+    }
+  }, 1000);
   const onData = (d) => {
     const t = stripAnsi(d.toString());
     L.out = (L.out + t).slice(-8000);
@@ -318,9 +337,9 @@ function startGeminiLogin() {
   proc.on('error', (e) => { L.out += '\n' + e.message; });
   proc.on('close', (code) => {
     clearTimeout(timer);
+    clearInterval(poll);
     L.done = true;
-    const a = geminiAuth();
-    L.state = code === 0 || a.google ? 'ok' : 'error';
+    L.state = L.fresh || geminiCredsTime() > L.t0 ? 'ok' : 'error';
     if (L.state === 'error') L.error = L.out.trim().split('\n').map((x) => x.trim()).filter((x) => x && !/accounts\.google\.com|Please visit|authorization code/i.test(x)).slice(-6).join('\n') || 'Gemini CLI завершился с кодом ' + code;
     emit('gemini-login', loginPublic(L));
     emit('gemini', geminiPublic());
