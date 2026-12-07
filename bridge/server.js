@@ -74,7 +74,9 @@ const DEFAULT_SETTINGS = {
   model: '',              // '' = модель по умолчанию у Claude Code
   effort: '',             // '' = как настроено в Claude Code; иначе low | medium | high | xhigh | max
   autoCompact: true,      // false = DISABLE_AUTO_COMPACT=1
-  provider: 'claude',     // claude | gemini — кто отвечает в чатах
+  provider: 'claude',     // claude | agy (Antigravity, подписка Google) | gemini (Gemini CLI, ключ API) — кто отвечает в чатах
+  agyModel: '',           // '' = как решит Antigravity CLI
+  agyPath: process.env.CM_AGY || 'agy',
   geminiModel: '',        // '' = как решит Gemini CLI
   geminiPath: process.env.CM_GEMINI || 'gemini',
   permissionMode: 'manual',
@@ -382,6 +384,11 @@ function updateUsage(i) {
   emit('usage', usage);
 }
 
+// ---------- Antigravity CLI ----------
+const agy = require('./agy')({
+  emit, which, getSettings: () => settings, HOME, HOST, PORT, MCP_TOKEN, instructions: GEMINI_MD, stripAnsi, shq,
+});
+
 // ---------- вложения ----------
 function safeFileName(n) {
   const base = String(n || 'file').split(/[\\/]/).pop().replace(/[\x00-\x1f<>:"|?*]/g, '_').replace(/^\.+/, '').trim();
@@ -416,7 +423,7 @@ function promptWithFiles(text, files) {
 }
 
 function startRun(chat, text, files = []) {
-  const prov = settings.provider === 'gemini' ? 'gemini' : 'claude';
+  const prov = settings.provider === 'gemini' ? 'gemini' : settings.provider === 'agy' ? 'agy' : 'claude';
   const runId = crypto.randomBytes(8).toString('hex');
   const mcpFile = path.join(RUNS, runId + '.mcp.json');
   writeJson(mcpFile, {
@@ -443,7 +450,10 @@ function startRun(chat, text, files = []) {
   let proc;
   const mode = engineMode();
   try {
-    if (prov === 'gemini') {
+    if (prov === 'agy') {
+      agy.writeConfig();
+      proc = agy.spawnAgy(agy.runArgs(chat, promptWithFiles(text, files)), { cwd, env: agy.env() });
+    } else if (prov === 'gemini') {
       writeGeminiConfig();
       const gargs = ['-o', 'stream-json', '--skip-trust', '--approval-mode', GEM_MODES[settings.permissionMode] || 'default'];
       if (settings.geminiModel) gargs.push('-m', settings.geminiModel);
@@ -463,7 +473,7 @@ function startRun(chat, text, files = []) {
     return fail(e.message);
   }
 
-  const run = { proc, runId, autoAllow: false, chatId: chat.id };
+  const run = { proc, runId, autoAllow: false, chatId: chat.id, prov, started: Date.now() };
   runs.set(chat.id, run);
 
   const userMsg = { role: 'user', text, ts: Date.now() };
@@ -477,7 +487,7 @@ function startRun(chat, text, files = []) {
   emit('run', { chatId: chat.id, running: true });
 
   proc.stdin.on('error', () => {});
-  proc.stdin.end(promptWithFiles(text, files));
+  proc.stdin.end(prov === 'agy' ? '' : promptWithFiles(text, files));
 
   let buf = '';
   let stderr = '';
@@ -493,7 +503,7 @@ function startRun(chat, text, files = []) {
       if (!line) continue;
       let ev;
       try { ev = JSON.parse(line); } catch { stderr += line + '\n'; continue; }
-      if (prov === 'gemini') handleGemini(ev); else handle(ev);
+      if (prov === 'gemini') handleGemini(ev); else if (prov === 'agy') handleAgy(ev); else handle(ev);
     }
   });
   proc.stderr.setEncoding('utf8');
@@ -630,6 +640,65 @@ function startRun(chat, text, files = []) {
       }
     }
   }
+  // stream-json Antigravity: {"event":"init"|"step_update"|"result", "<event>": {...}}
+  const agyAcc = new Map();
+  function handleAgy(ev) {
+    const kind = ev.event || ev.type || '';
+    const p = ev[kind] && typeof ev[kind] === 'object' ? ev[kind] : ev.data && typeof ev.data === 'object' ? ev.data : ev;
+    if (p.conversation_id) chat.agySessionId = p.conversation_id;
+    switch (kind) {
+      case 'init':
+        turn.model = p.model || settings.agyModel || 'Antigravity';
+        emit('status', { chatId: chat.id, text: 'Antigravity · ' + turn.model });
+        break;
+      case 'step_update': {
+        const key = 'agy-' + (p.step_index != null ? p.step_index : agyAcc.size);
+        const ti = p.tool_info || null;
+        const type = String(p.step_type || '');
+        if (type === 'tool' || ti) {
+          let t = findTool(turn.blocks, key);
+          if (!t) {
+            flushLive();
+            t = { type: 'tool', id: key, name: (ti && ti.name) || p.tool_name || 'tool', input: (ti && ti.parameters) || {}, result: null, isError: false };
+            turn.blocks.push(t);
+            emit('status', { chatId: chat.id, text: `инструмент ${t.name}…` });
+          }
+          if (ti && ti.parameters && !Object.keys(t.input || {}).length) t.input = ti.parameters;
+          if (p.state === 'DONE') {
+            const o = ti && ti.output;
+            t.result = String(o != null ? (typeof o === 'string' ? o : JSON.stringify(o, null, 1)) : (ti && ti.error && ti.error.message) || '').slice(0, 20000);
+            t.isError = !!(ti && ti.error);
+          }
+          sync();
+        } else if (type === 'agent_response' || (p.text_delta && type !== 'user_input')) {
+          if (p.text_delta) {
+            // на случай, если text_delta окажется накопленным текстом, а не приращением
+            const acc = agyAcc.get(key) || '';
+            const piece = acc && p.text_delta.startsWith(acc) ? p.text_delta.slice(acc.length) : p.text_delta;
+            agyAcc.set(key, acc && p.text_delta.startsWith(acc) ? p.text_delta : acc + p.text_delta);
+            if (piece) { live += piece; emit('delta', { chatId: chat.id, text: piece }); }
+          }
+          if (p.state === 'DONE') { flushLive(); sync(); }
+        }
+        break;
+      }
+      case 'result': {
+        gotResult = true;
+        flushLive();
+        const st = String(p.status || '').toUpperCase();
+        turn.done = { ok: st === 'SUCCESS', ms: p.duration_seconds != null ? Math.round(p.duration_seconds * 1000) : undefined, turns: p.num_turns };
+        if (st !== 'SUCCESS') turn.blocks.push({ type: 'error', text: agy.hint(p.error || ('Antigravity: ' + (st || 'ошибка'))) });
+        else if (!turn.blocks.some((b) => b.type === 'text') && p.response) turn.blocks.push({ type: 'text', text: p.response });
+        sync();
+        break;
+      }
+      case 'error':
+        flushLive();
+        turn.blocks.push({ type: 'error', text: agy.hint(p.message || p.error || JSON.stringify(p)) });
+        sync();
+        break;
+    }
+  }
   function sync() {
     saveChat(chat);
     emit('turn', { chatId: chat.id, index: chat.messages.length - 1, turn });
@@ -681,9 +750,10 @@ function startRun(chat, text, files = []) {
     runs.delete(chat.id);
     for (const [id, p] of pendingPerms) if (p.chatId === chat.id) { clearTimeout(p.timer); p.resolve({ behavior: 'deny', message: 'Запуск остановлен' }); pendingPerms.delete(id); }
     try { fs.unlinkSync(mcpFile); } catch {}
-    if (prov === 'gemini') flushLive();
+    if (prov === 'gemini' || prov === 'agy') flushLive();
     else if (live && !turn.blocks.some((b) => b.type === 'text')) turn.blocks.push({ type: 'text', text: live });
     if (run.stopped) turn.blocks.push({ type: 'error', text: 'Остановлено' });
+    else if (!gotResult && prov === 'agy') turn.blocks.push({ type: 'error', text: agy.hint(`Antigravity CLI завершился с кодом ${code}.\n${stderr.trim().split('\n').slice(-10).join('\n')}`) });
     else if (!gotResult) turn.blocks.push({ type: 'error', text: prov === 'gemini' ? geminiHint(`Gemini CLI завершился с кодом ${code}.\n${stderr.trim().split('\n').slice(-10).join('\n')}`) : explainFailure(code, stderr) });
     sync();
     emit('run', { chatId: chat.id, running: false });
@@ -830,13 +900,24 @@ async function mcpCall(rpc, runId) {
     case 'ping':
       return ok({});
     case 'tools/list':
-      return ok({ tools: runId === 'gemini' ? MCP_TOOLS.filter((t) => t.name !== 'approve') : MCP_TOOLS });
+      return ok({ tools: runId === 'gemini' || runId === 'agy' ? MCP_TOOLS.filter((t) => t.name !== 'approve') : MCP_TOOLS });
     case 'tools/call': {
       const name = params.name;
       const a = params.arguments || {};
-      if (name === 'approve' && runId !== 'gemini') {
+      if (name === 'approve' && runId !== 'gemini' && runId !== 'agy') {
         const decision = await askPermission(runId, a);
         return ok({ content: [{ type: 'text', text: JSON.stringify(decision) }] });
+      }
+      // Antigravity не умеет спросить разрешение в приложении — спрашивает мост, той же карточкой, что и для Claude
+      if (runId === 'agy' && (name === 'android' || name === 'android_shell')) {
+        const policy = agy.mcpPolicy(name);
+        if (policy === 'deny') return ok({ content: [{ type: 'text', text: 'Отклонено: в этом режиме приложение не выполняет действия на телефоне' }], isError: true });
+        if (policy === 'ask') {
+          const run = [...runs.values()].filter((r) => r.prov === 'agy').sort((x, y) => y.started - x.started)[0];
+          if (!run) return ok({ content: [{ type: 'text', text: 'Отклонено: нет активного запуска' }], isError: true });
+          const d = await askPermission(run.runId, { tool_name: 'mcp__android__' + name, input: a });
+          if (d.behavior !== 'allow') return ok({ content: [{ type: 'text', text: 'Отклонено: ' + (d.message || 'пользователь отказал') }], isError: true });
+        }
       }
       if (name === 'android') {
         const action = String(a.action || '');
@@ -960,6 +1041,7 @@ function state() {
     engine: engineStatus(),
     pending: [...pendingPerms.values()].map((p) => p.info),
     gemini: geminiPublic(),
+    agy: agy.publicState(),
     usage,
   };
 }
@@ -1026,7 +1108,8 @@ const server = http.createServer(async (req, res) => {
       if (b.model !== undefined && /^[a-zA-Z0-9._\-\[\]]{0,80}$/.test(b.model)) settings.model = b.model;
       if (b.effort !== undefined && (b.effort === '' || EFFORTS.includes(b.effort))) settings.effort = b.effort;
       if (typeof b.autoCompact === 'boolean') settings.autoCompact = b.autoCompact;
-      if (b.provider === 'claude' || b.provider === 'gemini') settings.provider = b.provider;
+      if (b.provider === 'claude' || b.provider === 'gemini' || b.provider === 'agy') settings.provider = b.provider;
+      if (b.agyModel !== undefined && /^[a-zA-Z0-9._\-]{0,80}$/.test(b.agyModel)) settings.agyModel = b.agyModel;
       if (b.geminiModel !== undefined && /^[a-zA-Z0-9._\-]{0,80}$/.test(b.geminiModel)) settings.geminiModel = b.geminiModel;
       if (!EMBEDDED) {
         if (b.engine !== undefined && ['auto', 'proot', 'native'].includes(b.engine)) settings.engine = b.engine;
@@ -1043,6 +1126,24 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, s);
     }
 
+    if (p.startsWith('/api/agy')) {
+      try {
+        if (p === '/api/agy' && req.method === 'GET') return send(res, 200, agy.publicState());
+        if (p === '/api/agy/models' && req.method === 'GET') return send(res, 200, await agy.models(url.searchParams.get('refresh') === '1'));
+        if (p === '/api/agy/usage' && req.method === 'GET') return send(res, 200, await agy.usage());
+        if (p === '/api/agy/install' && req.method === 'POST') { agy.install(); return send(res, 200, agy.publicState()); }
+        if (p === '/api/agy/login' && req.method === 'POST') { agy.startLogin(); return send(res, 200, agy.publicState()); }
+        if (p === '/api/agy/code' && req.method === 'POST') {
+          const c = String((await readBody(req)).code || '').trim();
+          if (!c || c.length > 2000 || /[\r\n\x1b]/.test(c)) return send(res, 400, { error: 'вставь код целиком, одной строкой' });
+          agy.sendCode(c);
+          return send(res, 200, agy.publicState());
+        }
+        if (p === '/api/agy/key' && req.method === 'POST') { agy.sendKey(String((await readBody(req)).key || '')); return send(res, 200, agy.publicState()); }
+        if (p === '/api/agy/cancel' && req.method === 'POST') { agy.cancelLogin(); return send(res, 200, agy.publicState()); }
+        if (p === '/api/agy/logout' && req.method === 'POST') { const r = await agy.logout(); return send(res, 200, { ...agy.publicState(), logout: r }); }
+      } catch (e) { return send(res, 400, { error: e.message }); }
+    }
     if (p === '/api/gemini' && req.method === 'GET') return send(res, 200, geminiPublic());
     if (p === '/api/gemini/install' && req.method === 'POST') {
       try { startGeminiInstall(); } catch (e) { return send(res, 400, { error: e.message }); }
@@ -1152,9 +1253,9 @@ const server = http.createServer(async (req, res) => {
         if (!t) return send(res, 400, { error: 'пустое сообщение' });
         if (runs.has(c.id)) return send(res, 409, { error: 'Claude ещё отвечает в этом чате' });
         if (/^\/compact\b/.test(t) && !c.sessionId) return send(res, 400, { error: 'Сжимать нечего — в чате ещё нет разговора' });
-        const eng = settings.provider === 'gemini' ? geminiStatus() : engineStatus();
-        if (!eng.ok) return send(res, 400, { error: (settings.provider === 'gemini' ? 'Gemini не готов: ' : 'Движок не готов: ') + eng.detail });
-        if (settings.provider === 'gemini' && /^\/compact\b/.test(t)) return send(res, 400, { error: '/compact — команда Claude Code, у Gemini её нет' });
+        const eng = settings.provider === 'gemini' ? geminiStatus() : settings.provider === 'agy' ? agy.status() : engineStatus();
+        if (!eng.ok) return send(res, 400, { error: (settings.provider === 'gemini' ? 'Gemini не готов: ' : settings.provider === 'agy' ? 'Antigravity не готов: ' : 'Движок не готов: ') + eng.detail });
+        if (settings.provider !== 'claude' && /^\/compact\b/.test(t)) return send(res, 400, { error: '/compact — команда Claude Code, здесь её нет' });
         const e = startRun(c, t, fl);
         if (e) return send(res, 500, { error: e });
         return send(res, 202, { ok: true });

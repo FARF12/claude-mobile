@@ -335,3 +335,7 @@ code { font-family: var(--mono); font-size: .88em; background: var(--surface); p
 .gem-step { font-size: 14px; line-height: 1.5; margin: 10px 0 4px; display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
 .spin-i { display: inline-block; width: 12px; height: 12px; margin-top: 4px; border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
 .syslog.err { color: #f3b8b0; border-color: rgba(224,108,95,.45); }
+.keys { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+.keys .btn { min-width: 44px; }
+.menu .info pre { margin: 6px 0 2px; white-space: pre-wrap; font: 12px/1.45 var(--mono); color: var(--text); }
+.err-line { color: var(--err); flex-basis: 100%; font-size: 13.5px; }

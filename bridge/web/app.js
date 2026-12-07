@@ -57,9 +57,11 @@
   const S = {
     chats: [], currentId: null, chat: null, running: new Set(), pending: new Map(),
     settings: {}, token: { kind: 'none' }, engine: { ok: false }, live: '', status: '', connected: false, android: false,
-    agents: [], draftAgent: '', attach: [], usage: {}, gemini: {}, gemSeq: 0, gemLog: '', tokTab: 'claude',
+    agents: [], draftAgent: '', attach: [], usage: {}, gemini: {}, gemSeq: 0, gemLog: '', tokTab: 'claude', agy: {}, agySeq: 0, agyLog: '',
   };
-  const isGem = () => S.settings.provider === 'gemini';
+  const isAgy = () => S.settings.provider === 'agy';
+  const isGem = () => S.settings.provider === 'gemini' || isAgy(); // «не Claude»: Antigravity или Gemini CLI
+  const provName = () => (isAgy() ? 'Antigravity' : isGem() ? 'Gemini' : 'Claude');
   const isTouch = matchMedia('(pointer: coarse)').matches;
 
   // ---------- API ----------
@@ -140,6 +142,16 @@
       fillGemini();
     });
     es.addEventListener('gemini-install', (e) => { S.gemLog = (S.gemLog + JSON.parse(e.data).data).slice(-6000); fillGemini(); });
+    es.addEventListener('agy', (e) => {
+      S.agySeq++;
+      const d = JSON.parse(e.data);
+      const was = ((S.agy || {}).login || {}).state;
+      S.agy = d;
+      if (d.login && d.login.state === 'ok' && was && was !== 'ok') toast('Вход в Google выполнен');
+      fillGemini(); renderChips();
+    });
+    es.addEventListener('agy-install', (e) => { S.agyLog = (S.agyLog + JSON.parse(e.data).data).slice(-6000); fillGemini(); });
+    es.addEventListener('agy-install-done', (e) => { const d = JSON.parse(e.data); toast(d.code === 0 ? 'Antigravity CLI установлен' : 'Установка не удалась (код ' + d.code + ') — смотри журнал', 4000); });
     es.addEventListener('gemini-install-done', (e) => { const d = JSON.parse(e.data); toast(d.code === 0 ? 'Gemini CLI установлен' : 'Установка не удалась (код ' + d.code + ') — смотри журнал', 4000); });
     es.onerror = () => setConn(false);
   }
@@ -148,7 +160,7 @@
 
   function applyState(st) {
     S.chats = st.chats; S.settings = st.settings; S.token = st.token; S.engine = st.engine; S.android = st.android;
-    S.embedded = !!st.embedded; S.storage = st.storage; S.usage = st.usage || {}; S.gemini = st.gemini || {};
+    S.embedded = !!st.embedded; S.storage = st.storage; S.usage = st.usage || {}; S.gemini = st.gemini || {}; S.agy = st.agy || {};
     S.running = new Set(st.chats.filter((c) => c.running).map((c) => c.id));
     S.pending = new Map((st.pending || []).map((p) => [p.id, p]));
     $('#aboutLine').textContent = `Мост ${st.version} · ${st.embedded ? 'встроенный Linux' : st.android ? 'Android (Termux)' : 'ПК (отладка)'}`;
@@ -227,7 +239,11 @@
     chip.classList.toggle('hot', m.id === 'bypassPermissions');
     const gem = isGem();
     let ml;
-    if (gem) {
+    if (isAgy()) {
+      const id = S.settings.agyModel || '';
+      const m = ((S.agy || {}).models || []).find((x) => x.id === id);
+      ml = !id ? 'Antigravity' : agyShort(m ? m.label : id);
+    } else if (gem) {
       const g = GEMINI_MODELS.find((x) => x.id === (S.settings.geminiModel || ''));
       ml = g ? g.short : S.settings.geminiModel;
     } else {
@@ -243,10 +259,10 @@
     ec.title = 'Эффорт: ' + ef.label.toLowerCase();
     ec.hidden = gem;
     $('#agentsTop').hidden = gem;
-    $('#input').placeholder = gem ? 'Напиши Gemini…' : 'Напиши Claude…';
+    $('#input').placeholder = 'Напиши ' + provName() + '…';
     renderAgentBar();
     renderUsage();
-    const hk = (gem ? 'g' : 'c') + (gem && gemReady() ? '1' : '0');
+    const hk = (S.settings.provider || 'claude') + (gem && provReady() ? '1' : '0');
     if (S.heroKey !== hk) { S.heroKey = hk; if (!S.currentId && S.connected) renderMessages(true); }
   }
 
@@ -357,7 +373,9 @@
   }
   function renderPerm(p) {
     const arg = toolInputText(p.tool, p.input);
-    return `<div class="perm" data-perm="${p.id}"><div class="ph">Claude хочет выполнить <b>${esc(toolName(p.tool))}</b></div><pre>${esc(arg.length > 3000 ? arg.slice(0, 3000) + '\n…' : arg)}</pre>` +
+    const last = !S.chat || S.chat.id !== p.chatId ? null : S.chat && (S.chat.messages || []).slice(-1)[0];
+    const who = { agy: 'Antigravity', gemini: 'Gemini' }[last && last.provider] || 'Claude';
+    return `<div class="perm" data-perm="${p.id}"><div class="ph">${who} хочет выполнить <b>${esc(toolName(p.tool))}</b></div><pre>${esc(arg.length > 3000 ? arg.slice(0, 3000) + '\n…' : arg)}</pre>` +
       `<div class="pb"><button class="btn small primary" data-allow="${p.id}">Разрешить</button><button class="btn small" data-always="${p.id}">Разрешать всё в этом ответе</button><button class="btn small danger" data-deny="${p.id}">Отклонить</button></div></div>`;
   }
   function renderAssistant(m, isLast, running) {
@@ -417,8 +435,8 @@
   function hero() {
     let warn = '';
     if (isGem()) {
-      if (!gemReady()) warn = `<div class="warnbox">Gemini ещё не подключён. <button data-open="token">Подключить</button></div>`;
-      return `<div class="hero"><img src="icon.svg" alt=""><h1>${greeting()}</h1><p>Gemini CLI на этом телефоне</p>${warn}<div class="suggest">${SUGGEST.map((s) => `<button data-suggest>${esc(s)}</button>`).join('')}</div></div>`;
+      if (!provReady()) warn = `<div class="warnbox">${provName()} ещё не подключён. <button data-open="token">Подключить</button></div>`;
+      return `<div class="hero"><img src="icon.svg" alt=""><h1>${greeting()}</h1><p>${isAgy() ? 'Antigravity (Google) на этом телефоне' : 'Gemini CLI на этом телефоне'}</p>${warn}<div class="suggest">${SUGGEST.map((s) => `<button data-suggest>${esc(s)}</button>`).join('')}</div></div>`;
     }
     if (!S.engine.ok) warn = `<div class="warnbox">Движок не готов: ${esc(S.engine.detail || 'Claude Code не найден')}. <button data-open="settings">Настройки</button></div>`;
     else if (S.token.kind === 'none' && S.android) warn = `<div class="warnbox">Токен не задан. Без него Claude Code попросит войти. <button data-open="token">Вставить токен</button></div>`;
@@ -505,7 +523,7 @@
     const c = (S.chat && S.chat.context) || {};
     const pct = c.used == null ? 0 : Math.min(100, Math.round((c.used / (c.window || 200000)) * 100));
     const auto = S.settings.autoCompact !== false;
-    if (isGem()) return openMenu($('#ctxPill'), [{ info: 'Сейчас отвечает Gemini. Контекст и сжатие (/compact) — это про чаты Claude; переключись на модель Claude, чтобы ими управлять.' }], () => {});
+    if (isGem()) return openMenu($('#ctxPill'), [{ info: 'Сейчас отвечает ' + provName() + '. Контекст и сжатие (/compact) — это про чаты Claude; переключись на модель Claude, чтобы ими управлять.' }], () => {});
     const info = c.used == null
       ? (c.compacted ? 'Контекст только что сжат — размер будет виден после следующего ответа' : 'Размер контекста появится после первого ответа')
       : `Контекст: <b>${fmtK(c.used)}</b> из ${fmtK(c.window || 200000)} токенов (${pct}%)<div class="bar"><i style="width:${pct}%"></i></div>`;
@@ -622,70 +640,109 @@
     $('#tokenInput').value = '';
   }
   function gemReady() { const g = S.gemini || {}, a = g.auth || {}; return !!(g.installed && (a.apiKey || a.google)); }
+  function agyReady() { const a = S.agy || {}; return !!(a.installed && a.signedIn === true); }
+  function provReady() { return isAgy() ? agyReady() : gemReady(); }
+  function agyShort(label) { return String(label).replace(/^Gemini\s+/, '').replace(/\s*\(([^()]+)\)$/, ' · $1'); }
   function fillGemini() {
     if ($('#tokenSheet').hidden) return;
-    const g = S.gemini || {}, a = g.auth || {}, L = g.login || { state: 'idle' };
-    const ready = gemReady();
-    const authLine = a.apiKey ? 'По ключу API ' + (a.keyMasked || '') : a.google ? 'Вход Google' + (a.account ? ': ' + a.account : '') : 'Вход не выполнен';
-    $('#gemStatus').innerHTML = `<span class="dot ${ready ? 'ok' : 'bad'}"></span><div><div>${g.installing ? 'Gemini CLI ставится…' : g.installed ? 'Gemini CLI установлен' : 'Gemini CLI не установлен'}</div><span class="muted small">${esc(g.installed ? authLine : 'Его нужно поставить один раз')}</span></div>`;
-    $('#gemInstallBox').hidden = !!g.installed && !g.installing;
+    fillAgy();
+    const g = S.gemini || {}, a = g.auth || {};
+    $('#gemStatus').innerHTML = `<span class="dot ${gemReady() ? 'ok' : 'bad'}"></span><div><div>${g.installing ? 'Gemini CLI ставится…' : g.installed ? 'Gemini CLI установлен' : 'Gemini CLI не установлен'}</div><span class="muted small">${esc(a.apiKey ? 'Ключ ' + (a.keyMasked || '') : 'Ключ не задан')}</span></div>`;
+    $('#gemInstall').hidden = !!g.installed && !g.installing;
     $('#gemInstall').disabled = !!g.installing;
     $('#gemInstall').textContent = g.installing ? 'Ставлю…' : 'Установить Gemini CLI';
     const log = $('#gemLog');
     log.hidden = !S.gemLog || (!!g.installed && !g.installing);
     if (log.textContent !== S.gemLog) { log.textContent = S.gemLog; log.scrollTop = log.scrollHeight; }
-    $('#gemLoginBox').hidden = !g.installed;
-    const active = ['starting', 'need-code', 'checking'].includes(L.state);
-    const lb = $('#gemLogin');
-    lb.hidden = active;
-    lb.textContent = a.google ? 'Войти заново' : 'Войти через Google';
-    lb.className = 'btn wide' + (a.google || a.apiKey ? '' : ' primary');
-    $('#gemFlow').hidden = !active;
-    $('#gemStep').innerHTML = L.state === 'starting' ? '<i class="spin-i"></i><span>Запускаю Gemini CLI…</span>'
-      : L.state === 'checking' ? '<i class="spin-i"></i><span>Проверяю код…</span>'
-      : '<span><b>1.</b> Открой ссылку и войди в аккаунт Google (тот, где подписка).<br><b>2.</b> Google покажет код — скопируй его и вставь сюда.</span>';
-    const needCode = L.state === 'need-code';
-    $('#gemUrlBtns').hidden = !needCode;
-    $('#gemCodeField').hidden = !needCode;
-    $('#gemCodeBtns').hidden = !needCode;
-    $('#gemErr').hidden = L.state !== 'error';
-    $('#gemErr').textContent = L.state === 'error' ? 'Вход не удался:\n' + (L.error || '') : '';
-    $('#gemUse').hidden = !ready || isGem();
-    $('#gemLogout').hidden = !a.google;
     $('#gemKeyDel').hidden = !a.apiKey;
   }
+  function fillAgy() {
+    const a = S.agy || {}, L = a.login || { state: 'idle' };
+    const ready = agyReady();
+    const line = !a.installed ? 'Его нужно поставить один раз' : a.signedIn === true ? 'Вход Google выполнен' : a.signedIn === false ? 'Вход не выполнен' : 'Проверяю вход…';
+    $('#agyStatus').innerHTML = `<span class="dot ${ready ? 'ok' : 'bad'}"></span><div><div>${a.installing ? 'Antigravity CLI ставится…' : a.installed ? 'Antigravity CLI установлен' : 'Antigravity CLI не установлен'}</div><span class="muted small">${esc(line)}</span></div>`;
+    $('#agyInstallBox').hidden = !!a.installed && !a.installing;
+    $('#agyInstall').disabled = !!a.installing;
+    $('#agyInstall').textContent = a.installing ? 'Ставлю…' : 'Установить Antigravity CLI';
+    const log = $('#agyLog');
+    log.hidden = !S.agyLog || (!!a.installed && !a.installing);
+    if (log.textContent !== S.agyLog) { log.textContent = S.agyLog; log.scrollTop = log.scrollHeight; }
+    $('#agyLoginBox').hidden = !a.installed;
+    const active = ['starting', 'need-code', 'checking', 'stuck'].includes(L.state);
+    const lb = $('#agyLogin');
+    lb.hidden = active;
+    lb.textContent = a.signedIn === true ? 'Войти заново' : 'Войти через Google';
+    lb.className = 'btn wide' + (a.signedIn === true ? '' : ' primary');
+    $('#agyFlow').hidden = !active;
+    $('#agyStep').innerHTML = L.state === 'starting' ? '<i class="spin-i"></i><span>Запускаю Antigravity CLI…</span>'
+      : L.state === 'checking' ? '<i class="spin-i"></i><span>Проверяю вход…</span>'
+      : L.state === 'stuck' ? '<span>Код отправлен, но вход пока не подтвердился. Если код был с ошибкой — вставь его заново.</span>'
+      : (L.error ? `<span class="err-line">Код не подошёл: ${esc(L.error)}. Ссылка новая — открой её ещё раз.</span>` : '') +
+        '<span><b>1.</b> Открой ссылку и войди в аккаунт Google, где подписка.<br><b>2.</b> Google покажет код — скопируй его и вставь сюда.</span>';
+    const needCode = L.state === 'need-code' || L.state === 'stuck';
+    $('#agyUrlBtns').hidden = !L.url || !needCode;
+    $('#agyCodeField').hidden = !needCode;
+    $('#agyCodeBtns').hidden = !needCode;
+    $('#agyStuck').hidden = L.state !== 'stuck';
+    if ($('#agyScreen').textContent !== (L.screen || '')) { $('#agyScreen').textContent = L.screen || ''; $('#agyScreen').scrollTop = 1e9; }
+    $('#agyErr').hidden = L.state !== 'error';
+    $('#agyErr').textContent = L.state === 'error' ? 'Вход не удался: ' + (L.error || '') + (L.screen ? '\n\n' + L.screen : '') : '';
+    $('#agyActions').hidden = !a.installed || !!a.installing;
+    $('#agyUse').hidden = !ready || isAgy();
+    $('#agyLogout').hidden = a.signedIn !== true;
+  }
   function openToken(tab) { S.tokTab = tab || (isGem() ? 'gemini' : 'claude'); openSheet('#tokenSheet'); }
+  // события моста приходят раньше ответа — если что-то пришло за время запроса, ответ уже устарел
   async function gemCall(method, url, body) {
-    // события моста приходят раньше ответа — если что-то пришло за время запроса, ответ уже устарел
     const seq = S.gemSeq;
     try { const r = await api(method, url, body); if (seq === S.gemSeq) S.gemini = r; fillGemini(); renderChips(); return true; } catch (e) { toast(e.message, 4000); return false; }
   }
+  async function agyCall(method, url, body) {
+    const seq = S.agySeq;
+    try { const r = await api(method, url, body); if (seq === S.agySeq) S.agy = r; fillGemini(); renderChips(); return r; } catch (e) { toast(e.message, 4000); return null; }
+  }
   $('#tokTabs').onclick = (e) => { const b = e.target.closest('button[data-tab]'); if (b) { S.tokTab = b.dataset.tab; fillToken(); } };
-  $('#gemInstall').onclick = () => { S.gemLog = ''; gemCall('POST', '/api/gemini/install'); };
-  $('#gemLogin').onclick = () => gemCall('POST', '/api/gemini/login');
-  $('#gemCancel').onclick = () => gemCall('POST', '/api/gemini/cancel');
-  $('#gemOpenUrl').onclick = () => {
-    const u = ((S.gemini || {}).login || {}).url;
+  $('#agyInstall').onclick = () => { S.agyLog = ''; agyCall('POST', '/api/agy/install'); };
+  $('#agyUpdate').onclick = () => { if (confirm('Скачать свежую версию Antigravity CLI? Вход сохранится.')) { S.agyLog = ''; agyCall('POST', '/api/agy/install'); } };
+  $('#agyLogin').onclick = () => agyCall('POST', '/api/agy/login');
+  $('#agyCancel').onclick = () => agyCall('POST', '/api/agy/cancel');
+  $('#agyOpenUrl').onclick = () => {
+    const u = ((S.agy || {}).login || {}).url;
     if (!u) return;
     if (window.CMAndroid && CMAndroid.openUrl) CMAndroid.openUrl(u); else window.open(u, '_blank', 'noopener');
   };
-  $('#gemCopyUrl').onclick = () => { const u = ((S.gemini || {}).login || {}).url; if (u) writeClipboard(u).then(() => toast('Ссылка скопирована'), () => {}); };
-  $('#gemPasteCode').onclick = async () => { try { $('#gemCode').value = (await readClipboard()).trim(); } catch (e) { toast(e.message); } };
-  $('#gemSendCode').onclick = async () => {
-    const code = $('#gemCode').value.trim();
+  $('#agyCopyUrl').onclick = () => { const u = ((S.agy || {}).login || {}).url; if (u) writeClipboard(u).then(() => toast('Ссылка скопирована'), () => {}); };
+  $('#agyPasteCode').onclick = async () => { try { $('#agyCode').value = (await readClipboard()).trim(); } catch (e) { toast(e.message); } };
+  $('#agySendCode').onclick = async () => {
+    const code = $('#agyCode').value.trim();
     if (!code) return toast('Вставь код со страницы Google');
-    if (await gemCall('POST', '/api/gemini/code', { code })) $('#gemCode').value = '';
+    if (await agyCall('POST', '/api/agy/code', { code })) $('#agyCode').value = '';
   };
+  $('#agyKeys').onclick = (e) => { const b = e.target.closest('button[data-key]'); if (b) agyCall('POST', '/api/agy/key', { key: b.dataset.key }); };
+  $('#agyLogout').onclick = async () => {
+    if (!confirm('Выйти из аккаунта Google в Antigravity?')) return;
+    const r = await agyCall('POST', '/api/agy/logout');
+    if (r && r.logout) toast(r.logout.signedIn ? 'Не получилось выйти: файл входа не нашёлся. Нажми «Войти заново» другим аккаунтом' : 'Вход удалён', 4000);
+  };
+  $('#agyUsage').onclick = async () => {
+    const btn = $('#agyUsage');
+    btn.disabled = true;
+    try {
+      const r = await api('GET', '/api/agy/usage');
+      openMenu(btn, [{ head: 'Лимиты подписки Google' }, { info: `<pre>${esc(r.text || 'нет данных')}</pre>` }], () => {});
+    } catch (e) { toast(e.message); }
+    btn.disabled = false;
+  };
+  $('#agyUse').onclick = async () => {
+    try { const st = await api('POST', '/api/settings', { provider: 'agy' }); S.settings = st.settings; renderChips(); closeSheets(); toast('Дальше отвечает Antigravity — модель выбирается в списке моделей'); } catch (e) { toast(e.message); }
+  };
+  $('#gemInstall').onclick = () => { S.gemLog = ''; gemCall('POST', '/api/gemini/install'); };
   $('#gemKeySave').onclick = async () => {
     const key = $('#gemKey').value.trim();
     if (!key) return toast('Вставь ключ');
     if (await gemCall('POST', '/api/gemini/key', { key })) { $('#gemKey').value = ''; toast('Ключ сохранён'); }
   };
   $('#gemKeyDel').onclick = () => { if (confirm('Удалить ключ Gemini API?')) gemCall('DELETE', '/api/gemini/key'); };
-  $('#gemLogout').onclick = () => { if (confirm('Выйти из аккаунта Google в Gemini?')) gemCall('POST', '/api/gemini/logout'); };
-  $('#gemUse').onclick = async () => {
-    try { const st = await api('POST', '/api/settings', { provider: 'gemini' }); S.settings = st.settings; renderChips(); closeSheets(); toast('Дальше отвечает Gemini — сменить можно в списке моделей'); } catch (e) { toast(e.message); }
-  };
 
   function fillSettings() {
     const e = S.engine;
@@ -778,7 +835,8 @@
   };
 
   $('#modeChip').onclick = () => openMenu($('#modeChip'), [
-    ...(isGem() ? [{ info: 'Gemini не умеет спрашивать разрешения в приложении: в «Спрашивать» и «Правки» он может отказаться запускать команды. Для полной работы — <b>«Без вопросов»</b>.' }, '-'] : []),
+    ...(isAgy() ? [{ info: 'Antigravity: команды на телефоне — только с твоего разрешения (карточкой). Свои правки файлов в «Спрашивать» он не делает — для них <b>«Правки»</b> или <b>«Авто»</b>.' }, '-']
+      : isGem() ? [{ info: 'Gemini не умеет спрашивать разрешения в приложении: в «Спрашивать» и «Правки» он может отказаться запускать команды. Для полной работы — <b>«Без вопросов»</b>.' }, '-'] : []),
     ...MODES.map((m) => ({ ...m, sel: m.id === S.settings.permissionMode })),
   ], async (it) => {
     try { const st = await api('POST', '/api/settings', { permissionMode: it.id }); S.settings = st.settings; renderChips(); } catch (e) { toast(e.message); }
@@ -787,26 +845,33 @@
     try { const st = await api('POST', '/api/settings', { effort: it.id }); S.settings = st.settings; renderChips(); } catch (e) { toast(e.message); }
   });
   $('#modelChip').onclick = () => {
-    const gem = isGem();
-    const cm = S.settings.model || '', gm = S.settings.geminiModel || '';
-    const c = (m) => ({ ...m, prov: 'claude', sel: !gem && m.id === cm });
-    const g = (m) => ({ ...m, prov: 'gemini', sel: gem && m.id === gm });
-    const gNote = !(S.gemini || {}).installed ? ' — нужно установить' : !gemReady() ? ' — нужен вход' : '';
+    const prov = S.settings.provider || 'claude';
+    const cm = S.settings.model || '', gm = S.settings.geminiModel || '', am = S.settings.agyModel || '';
+    const c = (m) => ({ ...m, prov: 'claude', sel: prov === 'claude' && m.id === cm });
+    const g = (m) => ({ ...m, prov: 'gemini', sel: prov === 'gemini' && m.id === gm });
+    const a = (m) => ({ ...m, prov: 'agy', sel: prov === 'agy' && m.id === am });
+    const ag = S.agy || {}, gg = S.gemini || {};
+    const aNote = !ag.installed ? ' — нужно установить' : ag.signedIn !== true ? ' — нужен вход' : '';
+    const showGemCli = gg.installed || (gg.auth || {}).apiKey || prov === 'gemini';
     openMenu($('#modelChip'), [
       { head: 'Claude' }, ...CLAUDE_MODELS.map(c),
       { head: 'Claude — прошлые версии' }, ...CLAUDE_OLD.map(c),
-      { head: 'Gemini' + gNote }, ...GEMINI_MODELS.map(g),
-      '-', { id: '__custom', label: 'Другая…', hint: 'Полное имя модели ' + (gem ? 'Gemini' : 'Claude') },
+      { head: 'Google по подписке · Antigravity' + aNote },
+      a({ id: '', label: 'Antigravity · по умолчанию', hint: 'Модель выберет Antigravity CLI' }),
+      ...(ag.models || []).map((m) => a({ id: m.id, label: m.label, hint: m.id })),
+      ...(ag.installed && ag.signedIn === true && !ag.modelsLive ? [{ info: '<span class="small">Список примерный — точный придёт с аккаунта</span>' }] : []),
+      ...(showGemCli ? [{ head: 'Gemini CLI · ключ API' }, ...GEMINI_MODELS.map(g)] : []),
+      '-', { id: '__custom', label: 'Другая…', hint: 'Полное имя модели ' + provName() },
     ], async (it) => {
       let body;
       if (it.id === '__custom') {
-        const v = prompt('Имя модели ' + (gem ? 'Gemini' : 'Claude'), gem ? gm : cm);
+        const v = prompt('Имя модели ' + provName(), prov === 'agy' ? am : prov === 'gemini' ? gm : cm);
         if (v == null) return;
-        body = gem ? { provider: 'gemini', geminiModel: v.trim() } : { provider: 'claude', model: v.trim() };
-      } else body = it.prov === 'gemini' ? { provider: 'gemini', geminiModel: it.id } : { provider: 'claude', model: it.id };
+        body = prov === 'agy' ? { provider: 'agy', agyModel: v.trim() } : prov === 'gemini' ? { provider: 'gemini', geminiModel: v.trim() } : { provider: 'claude', model: v.trim() };
+      } else body = it.prov === 'agy' ? { provider: 'agy', agyModel: it.id } : it.prov === 'gemini' ? { provider: 'gemini', geminiModel: it.id } : { provider: 'claude', model: it.id };
       try {
         const st = await api('POST', '/api/settings', body); S.settings = st.settings; renderChips();
-        if (body.provider === 'gemini' && !gemReady()) { toast('Сначала подключи Gemini'); openToken('gemini'); }
+        if (body.provider !== 'claude' && !provReady()) { toast('Сначала подключи ' + provName()); openToken('gemini'); }
       } catch (e) { toast(e.message); }
     });
   };

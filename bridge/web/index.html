@@ -108,7 +108,7 @@
 <section class="sheet" id="tokenSheet" hidden aria-label="Токен">
   <div class="sheet-grip"></div>
   <h2>Вход</h2>
-  <div class="seg" id="tokTabs"><button data-tab="claude">Claude</button><button data-tab="gemini">Gemini</button></div>
+  <div class="seg" id="tokTabs"><button data-tab="claude">Claude</button><button data-tab="gemini">Google</button></div>
   <div id="tokClaude">
   <p class="muted">Токен подписки, чтобы Claude Code работал без входа через браузер. Хранится только на этом телефоне, в Termux (<code>~/.claude-mobile/token</code>).</p>
   <div class="token-status" id="tokenStatus"></div>
@@ -135,41 +135,51 @@
   <button class="btn danger ghost" id="tokenDelete">Удалить токен</button>
   </div>
   <div id="tokGemini" hidden>
-    <p class="muted">Gemini CLI от Google — второй движок. Вход аккаунтом Google: работают и бесплатный уровень, и подписка Google AI Pro / Ultra. Вход хранится только на этом телефоне.</p>
-    <div class="token-status" id="gemStatus"></div>
-    <div id="gemInstallBox">
-      <button class="btn primary wide" id="gemInstall">Установить Gemini CLI</button>
-      <p class="muted small">Скачает Node.js 22 и @google/gemini-cli (~150 МБ). Занимает пару минут.</p>
+    <p class="muted">Модели Google по подписке AI Pro / Ultra — Gemini 4 Neon, Carbon, Hydrogen — работают через официальный Antigravity CLI. Вход аккаунтом Google хранится только на этом телефоне.</p>
+    <div class="token-status" id="agyStatus"></div>
+    <div id="agyInstallBox">
+      <button class="btn primary wide" id="agyInstall">Установить Antigravity CLI</button>
+      <p class="muted small">Скачает официальную сборку Google и проверит её контрольную сумму. Node.js не нужен.</p>
     </div>
-    <pre class="syslog" id="gemLog" hidden></pre>
-    <div id="gemLoginBox" hidden>
-      <button class="btn primary wide" id="gemLogin">Войти через Google</button>
-      <div id="gemFlow" hidden>
-        <div class="gem-step" id="gemStep"></div>
-        <div class="row-btns" id="gemUrlBtns"><button class="btn" id="gemOpenUrl">Открыть ссылку</button><button class="btn" id="gemCopyUrl">Копировать ссылку</button></div>
-        <label class="field" id="gemCodeField"><span>Код со страницы Google</span>
-          <input id="gemCode" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="4/0Ab…"></label>
-        <div class="row-btns" id="gemCodeBtns"><button class="btn" id="gemPasteCode">Вставить из буфера</button><button class="btn primary" id="gemSendCode">Отправить код</button></div>
-        <button class="btn ghost" id="gemCancel">Отменить вход</button>
+    <pre class="syslog" id="agyLog" hidden></pre>
+    <div id="agyLoginBox" hidden>
+      <button class="btn primary wide" id="agyLogin">Войти через Google</button>
+      <div id="agyFlow" hidden>
+        <div class="gem-step" id="agyStep"></div>
+        <div class="row-btns" id="agyUrlBtns"><button class="btn" id="agyOpenUrl">Открыть ссылку</button><button class="btn" id="agyCopyUrl">Копировать ссылку</button></div>
+        <label class="field" id="agyCodeField"><span>Код со страницы Google</span>
+          <input id="agyCode" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="4/0Ab…"></label>
+        <div class="row-btns" id="agyCodeBtns"><button class="btn" id="agyPasteCode">Вставить из буфера</button><button class="btn primary" id="agySendCode">Отправить код</button></div>
+        <div id="agyStuck" hidden>
+          <p class="muted small">Вход пока не подтвердился — возможно, Antigravity ждёт ещё шаг. Вот его экран, отвечай кнопками:</p>
+          <pre class="syslog" id="agyScreen"></pre>
+          <div class="keys" id="agyKeys"><button class="btn small" data-key="up">↑</button><button class="btn small" data-key="down">↓</button><button class="btn small" data-key="enter">Enter</button><button class="btn small" data-key="esc">Esc</button><button class="btn small" data-key="y">y</button><button class="btn small" data-key="n">n</button></div>
+        </div>
+        <button class="btn ghost" id="agyCancel">Отменить вход</button>
       </div>
-      <pre class="syslog err" id="gemErr" hidden></pre>
+      <pre class="syslog err" id="agyErr" hidden></pre>
     </div>
-    <button class="btn primary wide" id="gemUse" hidden>Отвечать через Gemini</button>
-    <details class="help" id="gemKeyBox">
-      <summary>Ключ Gemini API вместо входа</summary>
-      <p class="muted">Ключ из aistudio.google.com/apikey. Пока он сохранён, Gemini работает по ключу, а не по аккаунту Google.</p>
-      <div class="token-input"><input id="gemKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"></div>
-      <div class="row-btns"><button class="btn" id="gemKeyDel">Удалить ключ</button><button class="btn primary" id="gemKeySave">Сохранить ключ</button></div>
-    </details>
+    <div class="row-btns" id="agyActions" hidden><button class="btn" id="agyUsage">Лимиты</button><button class="btn" id="agyUpdate">Обновить CLI</button></div>
+    <button class="btn primary wide" id="agyUse" hidden>Отвечать через Antigravity</button>
     <details class="help">
       <summary>Если не работает</summary>
       <ol>
         <li>«Регион не поддерживается» — включи VPN на телефоне и повтори.</li>
-        <li>Спрашивать разрешения в приложении Gemini пока не умеет. В режимах «Спрашивать» и «Правки» он может отказаться запускать команды на телефоне — для полной работы выбери «Без вопросов».</li>
-        <li>Команды /compact и агенты есть только у Claude.</li>
+        <li>Команды на телефоне Antigravity выполняет только с твоего разрешения — приложение спросит карточкой, как у Claude. В режиме «Без вопросов» — сам.</li>
+        <li>Свои правки файлов в режиме «Спрашивать» Antigravity не делает: для них выбери «Правки», «Авто» или «Без вопросов».</li>
+        <li>Список моделей приходит с твоего аккаунта. Если какой-то нет — она не входит в подписку.</li>
       </ol>
     </details>
-    <button class="btn danger ghost" id="gemLogout" hidden>Выйти из Google</button>
+    <button class="btn danger ghost" id="agyLogout" hidden>Выйти из Google</button>
+    <details class="help" id="gemKeyBox">
+      <summary>Gemini CLI по ключу API (без подписки)</summary>
+      <p class="muted">Старый движок: модели Gemini 3.x по ключу из aistudio.google.com/apikey. Подписку Google он не использует.</p>
+      <div class="token-status" id="gemStatus"></div>
+      <button class="btn wide" id="gemInstall">Установить Gemini CLI</button>
+      <pre class="syslog" id="gemLog" hidden></pre>
+      <div class="token-input" style="margin-top:10px"><input id="gemKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"></div>
+      <div class="row-btns"><button class="btn" id="gemKeyDel">Удалить ключ</button><button class="btn primary" id="gemKeySave">Сохранить ключ</button></div>
+    </details>
   </div>
 </section>
 

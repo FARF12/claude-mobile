@@ -33,4 +33,7 @@ process.env.CM_STORAGE = '1';
 process.env.CM_CLAUDE = path.join(__dirname, 'mock-claude.js');
 process.env.CM_GEMINI = path.join(process.env.CM_HOME, 'gemini-bin.js'); // появляется после «установки»
 process.env.CM_GEMINI_INSTALL = path.join(__dirname, 'mock-install-gemini.js');
+process.env.CM_AGY = path.join(process.env.CM_HOME, 'agy-bin.js'); // появляется после «установки»
+process.env.CM_AGY_INSTALL = path.join(__dirname, 'mock-install-agy.js');
+process.env.CM_AGY_HOME = path.join(process.env.CM_HOME, 'agy-home'); // не трогаем настоящий ~/.gemini
 require('../server.js');
