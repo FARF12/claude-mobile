@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Mobile</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; }
+  body { background: #262624; color: #ece9e1; font: 15px/1.55 system-ui, Roboto, sans-serif; display: flex; flex-direction: column; }
+  .wrap { max-width: 560px; width: 100%; margin: 0 auto; padding: 26px 18px 18px; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .top { display: flex; align-items: center; gap: 10px; font-family: Georgia, "Noto Serif", serif; font-size: 22px; }
+  .top svg { width: 30px; height: 30px; }
+  .sub { color: #a6a39b; font-size: 14px; margin: 4px 0 16px; }
+  .steps { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .st { display: flex; align-items: center; gap: 10px; font-size: 14.5px; color: #75736d; }
+  .st i { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #44433f; flex: none; display: grid; place-items: center; font-style: normal; font-size: 11px; }
+  .st.done { color: #cfccc4; } .st.done i { background: #7fb069; border-color: #7fb069; color: #1f1e1d; }
+  .st.now { color: #ece9e1; } .st.now i { border-color: #d97757; border-right-color: transparent; animation: spin .9s linear infinite; }
+  .st.err i { background: #e06c5f; border-color: #e06c5f; color: #1f1e1d; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .now-text { font-size: 14px; color: #ecd8a8; margin: 4px 0 8px; min-height: 1.4em; }
+  .bar { height: 5px; background: #383835; border-radius: 4px; overflow: hidden; margin-bottom: 12px; }
+  .bar div { height: 100%; width: 0; background: #d97757; transition: width .3s; }
+  .bar.indef div { width: 30%; animation: slide 1.3s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+  .err { display: none; border: 1px solid rgba(224,108,95,.45); background: rgba(224,108,95,.09); color: #f3b8b0; border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-bottom: 10px; white-space: pre-wrap; word-break: break-word; }
+  pre { flex: 1; min-height: 120px; margin: 0; overflow: auto; background: #1b1b1a; border: 1px solid #2e2d2b; border-radius: 10px; padding: 9px 11px; font: 11.5px/1.45 ui-monospace, "Roboto Mono", monospace; white-space: pre-wrap; word-break: break-all; color: #a9a69e; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  button { font: inherit; border: 1px solid #44433f; background: #383835; color: #ece9e1; border-radius: 10px; padding: 9px 13px; font-size: 14px; }
+  button.primary { background: #d97757; border-color: #d97757; color: #fff; }
+  button.ok { border-color: rgba(127,176,105,.5); color: #a9d394; }
+  .hint { color: #a6a39b; font-size: 13px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <svg viewBox="0 0 48 48"><path fill="#d97757" d="M24 4l3.2 14.2L38 8.6l-6.8 12.6L45 24l-13.8 2.8L38 39.4l-10.8-9.6L24 44l-3.2-14.2L10 39.4l6.8-12.6L3 24l13.8-2.8L10 8.6l10.8 9.6z"/></svg>
+    Claude Mobile
+  </div>
+  <div class="sub" id="sub">Первый запуск: ставлю Linux и официальный Claude Code прямо в приложение. Нужен интернет, около 1 ГБ места и 5–15 минут.</div>
+
+  <div class="steps">
+    <div class="st" id="s-ubuntu"><i></i>Ubuntu (скачать и распаковать)</div>
+    <div class="st" id="s-pkg"><i></i>Пакеты: node, git, python</div>
+    <div class="st" id="s-claude"><i></i>Claude Code</div>
+    <div class="st" id="s-bridge"><i></i>Запуск</div>
+  </div>
+  <div class="now-text" id="now"></div>
+  <div class="bar indef" id="bar"><div></div></div>
+  <div class="err" id="err"></div>
+  <pre id="log"></pre>
+  <div class="row">
+    <button class="primary" id="retry" style="display:none">Повторить</button>
+    <button id="storage">Доступ к файлам</button>
+    <button id="battery">Не выключать в фоне</button>
+  </div>
+  <div class="row">
+    <button id="bridgeLog">Лог моста</button>
+    <button id="reinstall">Переустановить</button>
+  </div>
+  <div class="hint">Можно свернуть приложение — установка идёт в фоне, прогресс в уведомлении.</div>
+</div>
+<script>
+  var A = window.CMAndroid;
+  var $ = function (id) { return document.getElementById(id); };
+  var ORDER = ['s-ubuntu', 's-pkg', 's-claude', 's-bridge'];
+  var opened = false;
+
+  function stepOf(s) {
+    if (/Ubuntu|контрольн|Подготовка|Удаляю/i.test(s)) return 0;
+    if (/Пакеты|пакеты/i.test(s)) return 1;
+    if (/Claude Code/i.test(s)) return 2;
+    return 3;
+  }
+  function paint(st) {
+    var idx = st.phase === 'running' ? 4 : st.phase === 'starting' ? 3 : (st.phase === 'installing' || st.phase === 'error') ? stepOf(st.step) : -1;
+    ORDER.forEach(function (id, i) {
+      var el = $(id);
+      el.className = 'st' + (i < idx ? ' done' : i === idx ? (st.phase === 'error' ? ' err' : ' now') : '');
+      el.querySelector('i').textContent = i < idx ? '✓' : '';
+    });
+    if (st.phase === 'error') {
+      $('err').style.display = 'block';
+      var hint = /страниц|регион|403|not allowed/i.test((st.log || []).slice(-30).join('\n'))
+        ? '\n\nПохоже, сервисы Anthropic недоступны из этой сети. Для работы Claude всё равно нужен VPN на телефоне — включи его для всего телефона и нажми «Повторить».' : '';
+      $('err').textContent = 'Ошибка: ' + (st.error || 'неизвестно') + hint;
+      $('retry').style.display = '';
+      $('now').textContent = '';
+    } else {
+      $('err').style.display = 'none';
+      $('retry').style.display = st.phase === 'stopped' || st.phase === 'idle' ? '' : 'none';
+      $('now').textContent = st.phase === 'stopped' ? 'Остановлено' : (st.step || '');
+    }
+    var bar = $('bar');
+    if (st.progress >= 0 && st.phase === 'installing') { bar.className = 'bar'; bar.firstChild.style.width = st.progress + '%'; }
+    else if (st.phase === 'installing' || st.phase === 'starting') { bar.className = 'bar indef'; bar.firstChild.style.width = ''; }
+    else { bar.className = 'bar'; bar.firstChild.style.width = st.phase === 'running' ? '100%' : '0'; }
+    var log = $('log');
+    var atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    log.textContent = (st.log || []).join('\n');
+    if (atBottom) log.scrollTop = log.scrollHeight;
+    if (st.phase === 'running' && !opened) {
+      // если мост «работает», но страница не открылась — не долбим его чаще раза в 5 секунд
+      var last = 0;
+      try { last = +sessionStorage.getItem('cmOpen') || 0; } catch (e) {}
+      if (Date.now() - last < 5000) { $('now').textContent = 'Мост запущен, жду ответа…'; return; }
+      opened = true;
+      try { sessionStorage.setItem('cmOpen', String(Date.now())); } catch (e) {}
+      $('now').textContent = 'Открываю…';
+      setTimeout(function () { A.openBridge(); }, 400);
+    }
+  }
+  function tick() {
+    if (!A) return;
+    try { paint(JSON.parse(A.state())); } catch (e) {}
+    $('storage').className = A.hasStorage() ? 'ok' : '';
+    $('storage').textContent = A.hasStorage() ? 'Файлы: доступ есть' : 'Доступ к файлам';
+    $('battery').className = A.batteryUnrestricted() ? 'ok' : '';
+    $('battery').textContent = A.batteryUnrestricted() ? 'Фон: без ограничений' : 'Не выключать в фоне';
+  }
+  $('retry').onclick = function () { A.retry(); };
+  $('storage').onclick = function () { A.requestStorage(); };
+  $('battery').onclick = function () { A.requestBattery(); };
+  $('bridgeLog').onclick = function () { $('log').textContent = A.bridgeLog() || '(пусто)'; };
+  $('reinstall').onclick = function () {
+    if (confirm('Удалить Ubuntu и Claude Code и поставить заново? Чаты и токен тоже удалятся.')) { opened = false; A.reinstall(); }
+  };
+  window.cmBack = function () { return false; };
+  tick();
+  setInterval(tick, 700);
+</script>
+</body>
+</html>

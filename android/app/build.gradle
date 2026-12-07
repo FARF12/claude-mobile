@@ -1,0 +1,77 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Мост (bridge/) кладём в assets/bridge — служба копирует его внутрь Ubuntu при каждом запуске.
+def bridgeAssets = layout.buildDirectory.dir("generated/bridgeAssets")
+tasks.register('copyBridge', Sync) {
+    from(rootProject.file('../bridge')) {
+        // setup.sh/run-claude.sh/inner.sh — для старой схемы с отдельным Termux, внутри APK не нужны
+        exclude 'dev/**', 'setup.sh', 'run-claude.sh', 'inner.sh'
+    }
+    into bridgeAssets.map { it.dir('bridge') }
+}
+preBuild.dependsOn 'copyBridge'
+
+android {
+    namespace 'dev.claudemobile.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'dev.claudemobile.app'
+        minSdk 24
+        // 28 — как у Termux с F-Droid: на 29+ Android запрещает запускать программы из папки приложения,
+        // а proot запускает бинарники Ubuntu именно оттуда
+        targetSdk 28
+        // Версию меняем только здесь: пуш в main с новой versionName = новый релиз на GitHub (release.yml),
+        // приложение сравнивает тег vX.Y.Z со своим versionCode = X*10000 + Y*100 + Z
+        versionName '0.3.0'
+        versionCode versionName.tokenize('.').inject(0) { c, n -> c * 100 + (n as int) }
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    sourceSets {
+        main.assets.srcDirs += bridgeAssets
+    }
+
+    packaging {
+        jniLibs {
+            // proot и loader должны лежать файлами в nativeLibraryDir, чтобы их можно было запускать
+            useLegacyPackaging true
+        }
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+        disable 'ExpiredTargetSdkVersion', 'OldTargetApi'
+    }
+
+    // В CI ключ приходит из секрета (CM_KEYSTORE и пр.), локально — отладочный ключ.
+    // Ключ должен быть один и тот же, иначе Android не даст поставить обновление поверх.
+    def ciKeystore = System.getenv('CM_KEYSTORE')
+    signingConfigs {
+        if (ciKeystore) {
+            ci {
+                storeFile file(ciKeystore)
+                storePassword System.getenv('CM_KEYSTORE_PASS') ?: 'android'
+                keyAlias System.getenv('CM_KEY_ALIAS') ?: 'androiddebugkey'
+                keyPassword System.getenv('CM_KEY_PASS') ?: 'android'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig ciKeystore ? signingConfigs.ci : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

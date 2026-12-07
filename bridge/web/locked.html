@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Claude Mobile — нужен ключ</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #262624; color: #ece9e1; font: 15px/1.5 system-ui, sans-serif; padding: 20px; box-sizing: border-box; }
+  .box { max-width: 420px; width: 100%; }
+  h1 { font-family: Georgia, serif; font-weight: 400; font-size: 24px; margin: 12px 0 8px; }
+  p { color: #a6a39b; }
+  input { width: 100%; box-sizing: border-box; background: #1f1e1d; border: 1px solid #44433f; border-radius: 10px; padding: 11px 12px; color: #ece9e1; font: 14px ui-monospace, monospace; }
+  button { margin-top: 10px; width: 100%; padding: 11px; border: 0; border-radius: 11px; background: #d97757; color: #fff; font-size: 15px; }
+  code { background: #30302e; padding: 1px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<form class="box" onsubmit="location.href='/?key='+encodeURIComponent(document.getElementById('k').value.trim());return false;">
+  <h1>Нужен ключ моста</h1>
+  <p>Мост работает, но этот экран к нему ещё не привязан. Ключ печатается в Termux при запуске <code>claude-mobile</code> и лежит в <code>~/.claude-mobile/key</code>.</p>
+  <input id="k" placeholder="ключ моста" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button>Подключиться</button>
+</form>
+</body>
+</html>

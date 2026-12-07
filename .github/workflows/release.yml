@@ -1,0 +1,77 @@
+# Пуш в main с новой versionName в android/app/build.gradle → сборка APK → релиз vX.Y.Z.
+# Приложение раз в 6 часов смотрит последний релиз и предлагает обновиться.
+# Если релиз с такой версией уже есть — ничего не собирается (обычные правки без смены версии не выкатываются).
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Версия
+        id: v
+        run: |
+          V=$(grep -oP "versionName '\K[^']+" android/app/build.gradle)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" >/dev/null 2>&1; then
+            echo "Релиз v$V уже есть — пропускаю"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ключ подписи
+        if: steps.v.outputs.skip != '1'
+        env:
+          KS: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KS" ]; then
+            echo "::error::Нет секрета SIGNING_KEYSTORE_B64 — без того же ключа обновление не встанет поверх"
+            exit 1
+          fi
+          echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - uses: actions/setup-java@v4
+        if: steps.v.outputs.skip != '1'
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+        if: steps.v.outputs.skip != '1'
+
+      - name: Сборка
+        if: steps.v.outputs.skip != '1'
+        working-directory: android
+        env:
+          CM_KEYSTORE: ${{ runner.temp }}/release.jks
+          CM_KEYSTORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+          CM_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          CM_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Релиз
+        if: steps.v.outputs.skip != '1'
+        run: |
+          V=${{ steps.v.outputs.version }}
+          cp android/app/build/outputs/apk/release/app-release.apk "ClaudeMobile-$V.apk"
+          PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          { echo "Что нового:"; git log --no-merges --pretty='- %s' ${PREV:+$PREV..}HEAD | head -40; } > notes.md
+          gh release create "v$V" "ClaudeMobile-$V.apk" --title "Claude Mobile $V" --notes-file notes.md

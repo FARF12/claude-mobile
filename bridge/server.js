@@ -1,0 +1,765 @@
+#!/usr/bin/env node
+// Claude Mobile — мост между Android-приложением и официальным Claude Code.
+// Запускается в Termux (или на ПК для отладки), без зависимостей.
+// Отдаёт веб-интерфейс, хранит чаты, запускает `claude -p` в режиме stream-json
+// и поднимает маленький MCP-сервер: android_shell + запрос разрешений в интерфейс.
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+const VERSION = '0.1.0';
+const HOST = '127.0.0.1';
+const PORT = Number(process.env.CM_PORT || argValue('--port') || 8765);
+const HOME = os.homedir();
+const DATA = process.env.CM_HOME || argValue('--data') || path.join(HOME, '.claude-mobile');
+const CHATS = path.join(DATA, 'chats');
+const RUNS = path.join(DATA, 'run');
+const WEB = path.join(__dirname, 'web');
+// встроенный режим: мост внутри Ubuntu (proot) в самом приложении, Android — через Java API
+const EMBEDDED = process.env.CM_EMBEDDED === '1';
+const ANDROID_API = process.env.CM_ANDROID_API || '';
+const ANDROID_TOKEN = process.env.CM_ANDROID_TOKEN || '';
+const IS_ANDROID = EMBEDDED || process.platform === 'android' || fs.existsSync('/system/build.prop');
+const APP_COMPONENT = 'dev.claudemobile.app/.MainActivity';
+// Termux home внутри proot-distro с --termux-home виден как /root
+const TERMUX_HOME = '/data/data/com.termux/files/home';
+
+for (const d of [DATA, CHATS, RUNS]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+
+function argValue(name) {
+  const i = process.argv.indexOf(name);
+  return i > 0 ? process.argv[i + 1] : undefined;
+}
+
+// ---------- хранилище ----------
+function readJson(file, def) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return def; }
+}
+function writeJson(file, obj, mode) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 1), { mode: mode || 0o600 });
+  fs.renameSync(tmp, file);
+}
+function secretFile(name) { return path.join(DATA, name); }
+
+function loadKey() {
+  // ключ задаёт приложение (служба Android) — так ему не нужно его откуда-то читать
+  if (/^[a-f0-9]{32,}$/.test(process.env.CM_KEY || '')) return process.env.CM_KEY;
+  const f = secretFile('key');
+  let k = '';
+  try { k = fs.readFileSync(f, 'utf8').trim(); } catch {}
+  if (!/^[a-f0-9]{32,}$/.test(k)) {
+    k = crypto.randomBytes(24).toString('hex');
+    fs.writeFileSync(f, k, { mode: 0o600 });
+  }
+  return k;
+}
+const KEY = loadKey();
+// отдельный токен для MCP: он лежит в конфиге, который видит агент, и даёт доступ только к /mcp
+const MCP_TOKEN = crypto.randomBytes(24).toString('hex');
+
+const DEFAULT_SETTINGS = {
+  model: '',              // '' = модель по умолчанию у Claude Code
+  permissionMode: 'manual',
+  cwd: HOME,
+  engine: 'auto',         // auto | proot | native
+  claudePath: EMBEDDED ? (process.env.CM_CLAUDE || path.join(HOME, '.local/bin/claude')) : 'claude',
+  distro: 'ubuntu',
+};
+let settings = { ...DEFAULT_SETTINGS, ...readJson(secretFile('settings.json'), {}) };
+if (EMBEDDED) { settings.engine = 'native'; settings.claudePath = DEFAULT_SETTINGS.claudePath; }
+function saveSettings() { writeJson(secretFile('settings.json'), settings); }
+
+function readToken() {
+  try { return fs.readFileSync(secretFile('token'), 'utf8').trim(); } catch { return ''; }
+}
+function tokenKind(t) {
+  if (!t) return 'none';
+  if (t.startsWith('sk-ant-oat')) return 'oauth';
+  if (t.startsWith('sk-ant-api')) return 'apikey';
+  return 'unknown';
+}
+function maskToken(t) {
+  if (!t) return '';
+  return t.slice(0, 12) + '…' + t.slice(-4);
+}
+
+// чаты: { id, title, created, updated, sessionId, messages: [...] }
+const chatCache = new Map();
+function chatFile(id) { return path.join(CHATS, id + '.json'); }
+function validId(id) { return /^[a-z0-9-]{8,64}$/.test(id); }
+function getChat(id) {
+  if (!validId(id)) return null;
+  if (chatCache.has(id)) return chatCache.get(id);
+  const c = readJson(chatFile(id), null);
+  if (c) chatCache.set(id, c);
+  return c;
+}
+function saveChat(c) { c.updated = Date.now(); chatCache.set(c.id, c); writeJson(chatFile(c.id), c); }
+function listChats() {
+  const out = [];
+  for (const f of fs.readdirSync(CHATS)) {
+    if (!f.endsWith('.json')) continue;
+    const c = getChat(f.slice(0, -5));
+    if (c) out.push({ id: c.id, title: c.title, updated: c.updated, running: runs.has(c.id) });
+  }
+  return out.sort((a, b) => b.updated - a.updated);
+}
+function newChat(title) {
+  const c = { id: crypto.randomUUID(), title: title || 'Новый чат', created: Date.now(), updated: Date.now(), sessionId: null, messages: [] };
+  saveChat(c);
+  return c;
+}
+
+// ---------- SSE ----------
+const clients = new Set();
+function emit(type, data) {
+  const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of clients) { try { res.write(msg); } catch {} }
+}
+setInterval(() => { for (const res of clients) { try { res.write(': ping\n\n'); } catch {} } }, 20000).unref();
+
+// ---------- движок ----------
+function which(cmd) {
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    for (const e of exts) {
+      const p = path.join(dir, cmd + e);
+      try { if (fs.statSync(p).isFile()) return p; } catch {}
+    }
+  }
+  return null;
+}
+function prootReady() {
+  const rootfs = path.join(process.env.PREFIX || '/data/data/com.termux/files/usr', 'var/lib/proot-distro/installed-rootfs', settings.distro);
+  return fs.existsSync(rootfs) && fs.existsSync(path.join(__dirname, 'run-claude.sh'));
+}
+function engineMode() {
+  if (settings.engine === 'proot' || settings.engine === 'native') return settings.engine;
+  if (IS_ANDROID && prootReady()) return 'proot';
+  return 'native';
+}
+function engineStatus() {
+  const mode = engineMode();
+  if (mode === 'proot') {
+    const bin = path.join(HOME, '.local/bin/claude');
+    return { mode, ok: prootReady() && fs.existsSync(bin), detail: fs.existsSync(bin) ? `proot-distro ${settings.distro}` : 'claude не установлен внутри proot — запусти setup.sh' };
+  }
+  const p = path.isAbsolute(settings.claudePath) ? (fs.existsSync(settings.claudePath) ? settings.claudePath : null) : which(settings.claudePath);
+  return { mode, ok: !!p, detail: p || `не найден: ${settings.claudePath}` };
+}
+// путь с точки зрения процесса claude (внутри proot Termux home = /root)
+function enginePath(p) {
+  if (engineMode() !== 'proot') return p;
+  return p.startsWith(TERMUX_HOME) ? '/root' + p.slice(TERMUX_HOME.length) : p;
+}
+
+const SYSTEM_APPEND = EMBEDDED
+  ? `Ты работаешь на Android-телефоне внутри приложения Claude Mobile: твой Bash — это Ubuntu (proot) прямо в приложении.
+Ответы читают на маленьком экране: пиши коротко, без широких таблиц.
+Для действий на самом телефоне (сведения об устройстве, приложения, ссылки, уведомления, буфер обмена, файлы в /sdcard) сначала загляни в скилл android.
+Телефоном управляй инструментом mcp__android__android (действия info, apps, launch, open, share, notify, toast, clipboard_get, clipboard_set); команды Android (getprop, ls /storage…) — через mcp__android__android_shell.`
+  : `Ты работаешь на Android-телефоне через приложение Claude Mobile (мост в Termux).
+Ответы читают на маленьком экране: пиши коротко, без широких таблиц.
+Для действий на самом телефоне (файлы в /sdcard, приложения, уведомления, буфер обмена, сведения об устройстве) сначала загляни в скилл android.
+Команды Android (am, pm, getprop, termux-*) запускай через инструмент mcp__android__android_shell — он работает в родном окружении Termux, а не в Linux-контейнере.`;
+fs.writeFileSync(path.join(DATA, 'system-append.md'), SYSTEM_APPEND);
+
+const runs = new Map(); // chatId -> { proc, runId, autoAllow }
+const execs = new Map(); // консоль: id -> процесс
+const pendingPerms = new Map(); // reqId -> { chatId, resolve, timer, info }
+
+function cleanEnv() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_') || k.startsWith('ANTHROPIC_')) continue;
+    if (k === 'CM_KEY' || k === 'CM_ANDROID_TOKEN') continue; // секреты моста агенту не нужны
+    env[k] = v;
+  }
+  const t = readToken();
+  const kind = tokenKind(t);
+  if (kind === 'apikey') env.ANTHROPIC_API_KEY = t;
+  else if (t) env.CLAUDE_CODE_OAUTH_TOKEN = t;
+  env.MCP_TOOL_TIMEOUT = '900000';
+  env.CLAUDE_MOBILE = '1';
+  return env;
+}
+
+function startRun(chat, text) {
+  const runId = crypto.randomBytes(8).toString('hex');
+  const mcpFile = path.join(RUNS, runId + '.mcp.json');
+  writeJson(mcpFile, {
+    mcpServers: {
+      android: {
+        type: 'http',
+        url: `http://${HOST}:${PORT}/mcp`,
+        headers: { Authorization: `Bearer ${MCP_TOKEN}`, 'X-CM-Run': runId },
+      },
+    },
+  });
+
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+    '--permission-mode', settings.permissionMode || 'manual',
+    '--mcp-config', enginePath(mcpFile),
+    '--permission-prompt-tool', 'mcp__android__approve',
+    '--append-system-prompt-file', enginePath(path.join(DATA, 'system-append.md'))];
+  if (settings.model) args.push('--model', settings.model);
+  if (chat.sessionId) args.push('--resume', chat.sessionId);
+
+  const cwd = settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
+  let proc;
+  const mode = engineMode();
+  try {
+    if (mode === 'proot') {
+      const cwdB64 = Buffer.from(enginePath(cwd)).toString('base64');
+      proc = spawn('bash', [path.join(__dirname, 'run-claude.sh'), settings.distro, cwdB64, ...args], { cwd: HOME, env: cleanEnv() });
+    } else {
+      // .js — для отладки моста имитатором (dev/mock-claude.js)
+      if (settings.claudePath.endsWith('.js')) proc = spawn(process.execPath, [settings.claudePath, ...args], { cwd, env: cleanEnv(), windowsHide: true });
+      else proc = spawn(settings.claudePath, args, { cwd, env: cleanEnv(), windowsHide: true });
+    }
+  } catch (e) {
+    return fail(e.message);
+  }
+
+  const run = { proc, runId, autoAllow: false, chatId: chat.id };
+  runs.set(chat.id, run);
+
+  chat.messages.push({ role: 'user', text, ts: Date.now() });
+  if (chat.title === 'Новый чат') chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Новый чат';
+  const turn = { role: 'assistant', blocks: [], ts: Date.now() };
+  chat.messages.push(turn);
+  saveChat(chat);
+  emit('chat', { chat: summary(chat), messages: chat.messages });
+  emit('run', { chatId: chat.id, running: true });
+
+  proc.stdin.on('error', () => {});
+  proc.stdin.end(text);
+
+  let buf = '';
+  let stderr = '';
+  let live = '';
+  let gotResult = false;
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { stderr += line + '\n'; continue; }
+      handle(ev);
+    }
+  });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (d) => { stderr = (stderr + d).slice(-8000); });
+
+  function handle(ev) {
+    switch (ev.type) {
+      case 'system':
+        if (ev.subtype === 'init' && ev.session_id) {
+          chat.sessionId = ev.session_id;
+          turn.model = ev.model;
+          emit('status', { chatId: chat.id, text: ev.model ? `модель ${ev.model}` : 'запущен' });
+        }
+        break;
+      case 'stream_event': {
+        const e = ev.event || {};
+        if (e.type === 'content_block_delta' && e.delta && e.delta.type === 'text_delta') {
+          live += e.delta.text;
+          emit('delta', { chatId: chat.id, text: e.delta.text });
+        } else if (e.type === 'content_block_start' && e.content_block && e.content_block.type === 'tool_use') {
+          emit('status', { chatId: chat.id, text: `инструмент ${e.content_block.name}…` });
+        } else if (e.type === 'content_block_start' && e.content_block && e.content_block.type === 'thinking') {
+          emit('status', { chatId: chat.id, text: 'думает…' });
+        }
+        break;
+      }
+      case 'assistant': {
+        const content = (ev.message && ev.message.content) || [];
+        for (const b of content) {
+          if (b.type === 'text' && b.text) turn.blocks.push({ type: 'text', text: b.text });
+          else if (b.type === 'thinking' && b.thinking) turn.blocks.push({ type: 'thinking', text: b.thinking });
+          else if (b.type === 'tool_use') turn.blocks.push({ type: 'tool', id: b.id, name: b.name, input: b.input, result: null, isError: false });
+        }
+        live = '';
+        sync();
+        break;
+      }
+      case 'user': {
+        const content = (ev.message && ev.message.content) || [];
+        if (!Array.isArray(content)) break;
+        for (const b of content) {
+          if (b.type !== 'tool_result') continue;
+          const tool = turn.blocks.find((x) => x.type === 'tool' && x.id === b.tool_use_id);
+          if (!tool) continue;
+          tool.result = resultText(b.content).slice(0, 20000);
+          tool.isError = !!b.is_error;
+        }
+        sync();
+        break;
+      }
+      case 'result':
+        gotResult = true;
+        if (ev.session_id) chat.sessionId = ev.session_id;
+        turn.done = { ok: !ev.is_error, cost: ev.total_cost_usd, ms: ev.duration_ms, turns: ev.num_turns };
+        if (ev.is_error) {
+          const et = ev.result || (ev.errors || []).join('\n') || ev.subtype || 'ошибка';
+          turn.blocks = turn.blocks.filter((b) => !(b.type === 'text' && b.text.trim() === String(et).trim()));
+          const hint = /Request not allowed|unsupported_country|region|403/i.test(et) ? '\nПохоже, Anthropic не обслуживает эту сеть/регион: включи VPN на телефоне.'
+            : /authenticat|OAuth|log ?in/i.test(et) ? '\nПроверь токен в меню «Токен».' : '';
+          turn.blocks.push({ type: 'error', text: et + hint });
+        }
+        else if (!turn.blocks.some((b) => b.type === 'text') && ev.result) turn.blocks.push({ type: 'text', text: ev.result });
+        sync();
+        break;
+    }
+  }
+  function sync() {
+    saveChat(chat);
+    emit('turn', { chatId: chat.id, index: chat.messages.length - 1, turn });
+  }
+
+  let finished = false;
+  proc.on('error', (e) => {
+    stderr += '\n' + e.message;
+    // если процесс так и не стартовал, close может не прийти
+    setTimeout(() => finish(-1), 500);
+  });
+  proc.on('close', (code) => finish(code));
+  function finish(code) {
+    if (finished) return;
+    finished = true;
+    runs.delete(chat.id);
+    for (const [id, p] of pendingPerms) if (p.chatId === chat.id) { clearTimeout(p.timer); p.resolve({ behavior: 'deny', message: 'Запуск остановлен' }); pendingPerms.delete(id); }
+    try { fs.unlinkSync(mcpFile); } catch {}
+    if (live && !turn.blocks.some((b) => b.type === 'text')) turn.blocks.push({ type: 'text', text: live });
+    if (run.stopped) turn.blocks.push({ type: 'error', text: 'Остановлено' });
+    else if (!gotResult) turn.blocks.push({ type: 'error', text: explainFailure(code, stderr) });
+    sync();
+    emit('run', { chatId: chat.id, running: false });
+    emit('chats', listChats());
+  }
+  return null;
+
+  function fail(msg) {
+    return msg;
+  }
+}
+
+function explainFailure(code, stderr) {
+  const tail = stderr.trim().split('\n').slice(-12).join('\n');
+  let hint = '';
+  if (/Request not allowed|unsupported_country|not available in your (country|region)|403/i.test(stderr)) hint = 'Похоже, Anthropic не обслуживает эту сеть/регион: включи VPN на телефоне.';
+  else if (/not logged in|login|authenticat|401|invalid.*token|OAuth/i.test(stderr)) hint = 'Похоже на проблему со входом: проверь токен в меню «Токен».';
+  else if (/ENOENT|not found|No such file/i.test(stderr)) hint = 'Не найден claude — проверь движок в настройках или перезапусти setup.sh.';
+  return `Claude Code завершился с кодом ${code}. ${hint}\n${tail}`.trim();
+}
+
+function resultText(c) {
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) return c.map((x) => (x.type === 'text' ? x.text : x.type === 'image' ? '[картинка]' : JSON.stringify(x))).join('\n');
+  return c == null ? '' : JSON.stringify(c);
+}
+
+function summary(c) { return { id: c.id, title: c.title, updated: c.updated, running: runs.has(c.id) }; }
+
+function stopRun(chatId) {
+  const r = runs.get(chatId);
+  if (!r) return false;
+  r.stopped = true;
+  try { r.proc.kill('SIGTERM'); } catch {}
+  setTimeout(() => { try { r.proc.kill('SIGKILL'); } catch {} }, 3000).unref();
+  return true;
+}
+
+// ---------- MCP (streamable HTTP, только JSON-ответы) ----------
+const MCP_TOOLS = [
+  {
+    name: 'approve',
+    description: 'Служебный: спрашивает у пользователя в приложении разрешение на вызов инструмента.',
+    inputSchema: { type: 'object', properties: { tool_name: { type: 'string' }, input: { type: 'object' }, tool_use_id: { type: 'string' } }, required: ['tool_name', 'input'] },
+  },
+  {
+    name: 'android_shell',
+    description: EMBEDDED
+      ? 'Выполнить команду в самом Android (/system/bin/sh от имени приложения), а не в Ubuntu. Подходит для getprop, ls /storage, cat /proc/…, cmd/dumpsys там, где Android разрешает. Root нет. Возвращает stdout, stderr и код выхода.'
+      : 'Выполнить команду в родном окружении Android (Termux, bash), а не в Linux-контейнере. Тут доступны am, pm, getprop, settings, termux-* (Termux:API), файлы /sdcard. Возвращает stdout, stderr и код выхода.',
+    inputSchema: { type: 'object', properties: { command: { type: 'string', description: 'Команда для sh' }, timeout_sec: { type: 'number', description: 'Таймаут, по умолчанию 60, максимум 600' } }, required: ['command'] },
+  },
+];
+if (ANDROID_API) {
+  MCP_TOOLS.push({
+    name: 'android',
+    description: 'Действия на телефоне через приложение Claude Mobile. action: info — модель, Android, батарея, память, место, сеть; apps — установленные приложения (system:true — вместе с системными); launch — открыть приложение (package); open — открыть ссылку (url: http(s), geo:, tel:, mailto:, market:); share — поделиться текстом (text); notify — уведомление (title, text); toast — всплывашка (text); clipboard_get / clipboard_set (text) — буфер обмена.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['info', 'apps', 'launch', 'open', 'share', 'notify', 'toast', 'clipboard_get', 'clipboard_set'] },
+        package: { type: 'string' }, url: { type: 'string' }, text: { type: 'string' }, title: { type: 'string' }, system: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  });
+}
+
+async function androidApi(action, body, timeoutMs = 30000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetchJson(`${ANDROID_API}/${action}`, body, ctl.signal);
+    return r;
+  } finally {
+    clearTimeout(t);
+  }
+}
+// Node 18 в Ubuntu: fetch есть, но на всякий случай — через http
+function fetchJson(url, body, signal) {
+  return new Promise((resolve, reject) => {
+    const data = Buffer.from(JSON.stringify(body || {}));
+    const req = http.request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': data.length, Authorization: `Bearer ${ANDROID_TOKEN}` } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(new Error('Android API вернул не JSON')); } });
+    });
+    req.on('error', reject);
+    if (signal) signal.addEventListener('abort', () => req.destroy(new Error('таймаут Android API')));
+    req.end(data);
+  });
+}
+
+async function mcpCall(rpc, runId) {
+  const { id, method, params = {} } = rpc;
+  const ok = (result) => ({ jsonrpc: '2.0', id, result });
+  const err = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
+  switch (method) {
+    case 'initialize':
+      return ok({ protocolVersion: params.protocolVersion || '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'android', version: VERSION } });
+    case 'ping':
+      return ok({});
+    case 'tools/list':
+      return ok({ tools: MCP_TOOLS });
+    case 'tools/call': {
+      const name = params.name;
+      const a = params.arguments || {};
+      if (name === 'approve') {
+        const decision = await askPermission(runId, a);
+        return ok({ content: [{ type: 'text', text: JSON.stringify(decision) }] });
+      }
+      if (name === 'android') {
+        const action = String(a.action || '');
+        const { action: _drop, ...rest } = a;
+        let r;
+        try { r = await androidApi(action, rest); } catch (e) { r = { ok: false, error: e.message }; }
+        return ok({ content: [{ type: 'text', text: JSON.stringify(r, null, 1).slice(0, 60000) }], isError: r.ok === false });
+      }
+      if (name === 'android_shell') {
+        const r = await androidShell(String(a.command || ''), Math.min(Number(a.timeout_sec) || 60, 600));
+        const text = `exit=${r.code}${r.timedOut ? ' (таймаут)' : ''}\n--- stdout\n${r.stdout}\n--- stderr\n${r.stderr}`;
+        return ok({ content: [{ type: 'text', text: text.slice(0, 60000) }], isError: r.code !== 0 });
+      }
+      return err(-32602, 'Неизвестный инструмент ' + name);
+    }
+    default:
+      if (id === undefined) return null; // уведомление
+      return err(-32601, 'Метод не поддерживается: ' + method);
+  }
+}
+
+function askPermission(runId, a) {
+  const run = [...runs.values()].find((r) => r.runId === runId);
+  if (!run) return Promise.resolve({ behavior: 'deny', message: 'Нет активного запуска' });
+  if (run.autoAllow) return Promise.resolve({ behavior: 'allow', updatedInput: a.input || {} });
+  return new Promise((resolve) => {
+    const reqId = crypto.randomBytes(6).toString('hex');
+    const info = { id: reqId, chatId: run.chatId, tool: a.tool_name, input: a.input || {} };
+    const timer = setTimeout(() => {
+      pendingPerms.delete(reqId);
+      emit('permission-done', { id: reqId });
+      resolve({ behavior: 'deny', message: 'Пользователь не ответил за 10 минут' });
+    }, 600000);
+    pendingPerms.set(reqId, {
+      chatId: run.chatId, info, timer,
+      resolve: (d) => { emit('permission-done', { id: reqId }); resolve(d); },
+      input: a.input || {}, run,
+    });
+    emit('permission', info);
+  });
+}
+
+function androidShell(command, timeoutSec) {
+  if (ANDROID_API) {
+    return androidApi('shell', { command, timeout_sec: timeoutSec }, (timeoutSec + 10) * 1000)
+      .then((r) => (r.ok === false ? { code: -1, stdout: '', stderr: r.error || 'ошибка', timedOut: false } : { code: r.exit, stdout: r.stdout || '', stderr: r.stderr || '', timedOut: !!r.timed_out }))
+      .catch((e) => ({ code: -1, stdout: '', stderr: e.message, timedOut: false }));
+  }
+  return new Promise((resolve) => {
+    let shell, sargs;
+    if (process.platform === 'win32') { shell = 'powershell.exe'; sargs = ['-NoProfile', '-Command', command]; }
+    else { shell = which('bash') || '/system/bin/sh'; sargs = ['-c', command]; }
+    const p = spawn(shell, sargs, { cwd: HOME, env: process.env, windowsHide: true });
+    let out = '', errOut = '', timedOut = false;
+    p.stdout.on('data', (d) => { out = (out + d).slice(-40000); });
+    p.stderr.on('data', (d) => { errOut = (errOut + d).slice(-20000); });
+    p.stdin.end();
+    const t = setTimeout(() => { timedOut = true; try { p.kill('SIGKILL'); } catch {} }, timeoutSec * 1000);
+    p.on('error', (e) => { clearTimeout(t); resolve({ code: -1, stdout: out, stderr: errOut + e.message, timedOut }); });
+    p.on('close', (code) => { clearTimeout(t); resolve({ code: code == null ? -1 : code, stdout: out, stderr: errOut, timedOut }); });
+  });
+}
+
+// ---------- HTTP ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.ico': 'image/x-icon' };
+
+function parseCookies(h) {
+  const out = {};
+  for (const part of (h || '').split(';')) { const i = part.indexOf('='); if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); }
+  return out;
+}
+function safeEq(a, b) {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+function authed(req) {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ') && safeEq(auth.slice(7), KEY)) return true;
+  const c = parseCookies(req.headers.cookie).cm_key;
+  return c ? safeEq(c, KEY) : false;
+}
+function send(res, code, body, headers) {
+  const isStr = typeof body === 'string' || Buffer.isBuffer(body);
+  res.writeHead(code, { 'Content-Type': isStr ? 'text/plain; charset=utf-8' : 'application/json', 'Cache-Control': 'no-store', ...headers });
+  res.end(isStr ? body : JSON.stringify(body));
+}
+function readBody(req, limit = 2_000_000) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('too big')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      const s = Buffer.concat(chunks).toString('utf8');
+      if (!s) return resolve({});
+      try { resolve(JSON.parse(s)); } catch { reject(new Error('bad json')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function serveStatic(req, res, pathname) {
+  let rel = pathname === '/' ? '/index.html' : pathname;
+  const file = path.normalize(path.join(WEB, rel));
+  if (!file.startsWith(WEB)) return send(res, 403, 'forbidden');
+  fs.readFile(file, (err, data) => {
+    if (err) return send(res, 404, 'not found');
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+function state() {
+  const t = readToken();
+  return {
+    version: VERSION,
+    android: IS_ANDROID,
+    embedded: EMBEDDED,
+    storage: EMBEDDED ? process.env.CM_STORAGE === '1' : null,
+    chats: listChats(),
+    settings,
+    token: { kind: tokenKind(t), masked: maskToken(t) },
+    engine: engineStatus(),
+    pending: [...pendingPerms.values()].map((p) => p.info),
+  };
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${HOST}`);
+  const p = url.pathname;
+  try {
+    // вход по ключу: /?key=... ставит cookie
+    if (req.method === 'GET' && url.searchParams.has('key')) {
+      if (!safeEq(url.searchParams.get('key'), KEY)) return send(res, 403, 'Неверный ключ моста');
+      res.writeHead(302, { 'Set-Cookie': `cm_key=${KEY}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000`, Location: '/' });
+      return res.end();
+    }
+    if (req.method === 'GET' && (p === '/health')) return send(res, 200, { ok: true, version: VERSION });
+
+    if (p === '/mcp') {
+      const auth = req.headers.authorization || '';
+      if (!(auth.startsWith('Bearer ') && safeEq(auth.slice(7), MCP_TOKEN))) return send(res, 401, { error: 'нужен токен MCP' });
+      if (req.method !== 'POST') return send(res, 405, 'POST only', { Allow: 'POST' });
+      const runId = String(req.headers['x-cm-run'] || '');
+      const body = await readBody(req);
+      if (Array.isArray(body)) {
+        const out = (await Promise.all(body.map((r) => mcpCall(r, runId)))).filter(Boolean);
+        return out.length ? send(res, 200, out) : (res.writeHead(202), res.end());
+      }
+      const out = await mcpCall(body, runId);
+      if (!out) { res.writeHead(202); return res.end(); }
+      return send(res, 200, out);
+    }
+
+    if (!authed(req)) {
+      if (req.method === 'GET' && !p.startsWith('/api')) return serveStatic(req, res, '/locked.html');
+      return send(res, 401, { error: 'нужен ключ моста' });
+    }
+
+    if (!p.startsWith('/api/')) return serveStatic(req, res, p);
+
+    if (p === '/api/events' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+      res.write(`event: hello\ndata: ${JSON.stringify(state())}\n\n`);
+      clients.add(res);
+      req.on('close', () => clients.delete(res));
+      return;
+    }
+    if (p === '/api/state' && req.method === 'GET') return send(res, 200, state());
+
+    if (p === '/api/token') {
+      if (req.method === 'POST') {
+        const { token } = await readBody(req);
+        const t = String(token || '').trim();
+        if (!t) return send(res, 400, { error: 'пустой токен' });
+        if (!/^[\x21-\x7e]+$/.test(t) || t.length > 400) return send(res, 400, { error: 'токен содержит недопустимые символы' });
+        fs.writeFileSync(secretFile('token'), t, { mode: 0o600 });
+        return send(res, 200, state().token);
+      }
+      if (req.method === 'DELETE') { try { fs.unlinkSync(secretFile('token')); } catch {} return send(res, 200, state().token); }
+    }
+
+    if (p === '/api/settings' && req.method === 'POST') {
+      const b = await readBody(req);
+      const modes = ['manual', 'acceptEdits', 'auto', 'plan', 'bypassPermissions', 'dontAsk'];
+      if (b.permissionMode !== undefined && modes.includes(b.permissionMode)) settings.permissionMode = b.permissionMode;
+      if (b.model !== undefined && /^[a-zA-Z0-9._\-\[\]]{0,80}$/.test(b.model)) settings.model = b.model;
+      if (!EMBEDDED) {
+        if (b.engine !== undefined && ['auto', 'proot', 'native'].includes(b.engine)) settings.engine = b.engine;
+        if (b.claudePath !== undefined && typeof b.claudePath === 'string' && b.claudePath.length < 300) settings.claudePath = b.claudePath.trim() || 'claude';
+        if (b.distro !== undefined && /^[a-z0-9._-]{1,40}$/.test(b.distro)) settings.distro = b.distro;
+      }
+      if (b.cwd !== undefined && typeof b.cwd === 'string') {
+        if (!fs.existsSync(b.cwd)) return send(res, 400, { error: 'папка не найдена: ' + b.cwd });
+        settings.cwd = b.cwd;
+      }
+      saveSettings();
+      const s = state();
+      emit('settings', { settings: s.settings, engine: s.engine });
+      return send(res, 200, s);
+    }
+
+    if (p === '/api/chats' && req.method === 'POST') {
+      const c = newChat();
+      emit('chats', listChats());
+      return send(res, 200, c);
+    }
+
+    let m;
+    if ((m = p.match(/^\/api\/chats\/([a-z0-9-]+)(\/[a-z]+)?$/))) {
+      const c = getChat(m[1]);
+      if (!c) return send(res, 404, { error: 'чат не найден' });
+      const action = m[2] || '';
+      if (!action && req.method === 'GET') return send(res, 200, { ...c, running: runs.has(c.id) });
+      if (!action && req.method === 'PATCH') {
+        const { title } = await readBody(req);
+        if (typeof title === 'string' && title.trim()) { c.title = title.trim().slice(0, 80); saveChat(c); emit('chats', listChats()); }
+        return send(res, 200, summary(c));
+      }
+      if (!action && req.method === 'DELETE') {
+        stopRun(c.id);
+        chatCache.delete(c.id);
+        try { fs.unlinkSync(chatFile(c.id)); } catch {}
+        emit('chats', listChats());
+        return send(res, 200, { ok: true });
+      }
+      if (action === '/send' && req.method === 'POST') {
+        const { text } = await readBody(req);
+        const t = String(text || '').trim();
+        if (!t) return send(res, 400, { error: 'пустое сообщение' });
+        if (runs.has(c.id)) return send(res, 409, { error: 'Claude ещё отвечает в этом чате' });
+        const eng = engineStatus();
+        if (!eng.ok) return send(res, 400, { error: 'Движок не готов: ' + eng.detail });
+        const e = startRun(c, t);
+        if (e) return send(res, 500, { error: e });
+        return send(res, 202, { ok: true });
+      }
+      if (action === '/stop' && req.method === 'POST') return send(res, 200, { stopped: stopRun(c.id) });
+    }
+
+    // консоль: разовая команда в Linux-окружении, вывод идёт событиями exec / exec-done
+    if (p === '/api/exec' && req.method === 'POST') {
+      const { command } = await readBody(req);
+      const cmd = String(command || '').trim();
+      if (!cmd) return send(res, 400, { error: 'пустая команда' });
+      const id = crypto.randomBytes(5).toString('hex');
+      const cwd = settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
+      const proc = process.platform === 'win32'
+        ? spawn('powershell.exe', ['-NoProfile', '-Command', cmd], { cwd, env: cleanEnv(), windowsHide: true })
+        : spawn('bash', ['-lc', cmd], { cwd, env: { ...cleanEnv(), TERM: 'dumb' } });
+      execs.set(id, proc);
+      proc.stdin.end();
+      const out = (d) => emit('exec', { id, data: d.toString('utf8') });
+      proc.stdout.on('data', out);
+      proc.stderr.on('data', out);
+      proc.on('error', (e) => emit('exec', { id, data: e.message + '\n' }));
+      proc.on('close', (code) => { execs.delete(id); emit('exec-done', { id, code }); });
+      return send(res, 200, { id });
+    }
+    if ((m = p.match(/^\/api\/exec\/([a-f0-9]+)\/kill$/)) && req.method === 'POST') {
+      const pr = execs.get(m[1]);
+      if (pr) { try { pr.kill('SIGKILL'); } catch {} }
+      return send(res, 200, { ok: !!pr });
+    }
+
+    if ((m = p.match(/^\/api\/permission\/([a-f0-9]+)$/)) && req.method === 'POST') {
+      const pend = pendingPerms.get(m[1]);
+      if (!pend) return send(res, 404, { error: 'запрос уже закрыт' });
+      const { allow, always, message } = await readBody(req);
+      pendingPerms.delete(m[1]);
+      clearTimeout(pend.timer);
+      if (allow && always) pend.run.autoAllow = true;
+      pend.resolve(allow ? { behavior: 'allow', updatedInput: pend.input } : { behavior: 'deny', message: message || 'Пользователь отклонил' });
+      return send(res, 200, { ok: true });
+    }
+
+    return send(res, 404, { error: 'нет такого метода' });
+  } catch (e) {
+    return send(res, 500, { error: e.message });
+  }
+});
+
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') {
+    console.error(`Порт ${PORT} занят — мост, видимо, уже запущен.`);
+    if (process.argv.includes('--open')) openApp();
+    process.exit(0);
+  }
+  throw e;
+});
+
+function openApp() {
+  if (!IS_ANDROID || EMBEDDED) return;
+  const am = which('am');
+  if (!am) return console.log('Не нашёл am — открой приложение вручную и вставь ключ.');
+  spawn(am, ['start', '-n', APP_COMPONENT, '--es', 'pair', KEY, '--es', 'port', String(PORT)], { stdio: 'ignore' }).on('error', () => {});
+}
+
+server.listen(PORT, HOST, () => {
+  const eng = engineStatus();
+  console.log(`Claude Mobile мост ${VERSION}: http://${HOST}:${PORT}/`);
+  console.log(`Ключ моста: ${KEY}`);
+  console.log(`Движок: ${eng.mode} — ${eng.ok ? 'готов' : 'НЕ ГОТОВ'} (${eng.detail})`);
+  console.log(`Токен: ${tokenKind(readToken())}`);
+  if (process.argv.includes('--open')) openApp();
+});
+
+function shutdown() {
+  for (const id of runs.keys()) stopRun(id);
+  setTimeout(() => process.exit(0), 300);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
