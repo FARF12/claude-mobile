@@ -40,7 +40,28 @@ public final class Installer {
 
     File marker(String name) { return new File(env.files, "done-" + name); }
 
-    public boolean installed() { return marker("claude").exists() && new File(env.rootfs, "root/.local/bin/claude").exists(); }
+    public boolean installed() { return marker("claude").exists() && claudePresent(); }
+
+    /**
+     * ~/.local/bin/claude — симлинк с абсолютной целью (/root/.local/share/…). Обычный File.exists()
+     * разрешает её от корня Android, где /root нет, и всегда говорит «нет» — отсюда переустановка
+     * при каждом запуске. Поэтому ссылки разворачиваем сами, внутри rootfs.
+     */
+    boolean claudePresent() {
+        File f = inRootfs("root/.local/bin/claude");
+        return f != null && f.isFile() && f.length() > 0;
+    }
+
+    File inRootfs(String path) {
+        String cur = path;
+        for (int i = 0; i < 16; i++) {
+            File f = new File(env.rootfs, cur);
+            String target;
+            try { target = Os.readlink(f.getPath()); } catch (Exception notLink) { return f; }
+            cur = target.startsWith("/") ? target.substring(1) : new File(new File(cur).getParent(), target).getPath();
+        }
+        return null; // петля ссылок
+    }
 
     public void run() throws Exception {
         env.prepareLibs();
@@ -83,7 +104,7 @@ public final class Installer {
             touch(marker("packages"));
         }
 
-        if (!marker("claude").exists() || !new File(env.rootfs, "root/.local/bin/claude").exists()) {
+        if (!marker("claude").exists() || !claudePresent()) {
             st.set("installing", "Ставлю официальный Claude Code", -1);
             putInstallScript();
             exec("bash /root/.claude-mobile/install-claude.sh", "Claude Code");
