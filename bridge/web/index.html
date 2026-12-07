@@ -88,6 +88,10 @@
           <button class="chip" id="modelChip" title="Модель"></button>
           <button class="chip" id="effortChip" title="Эффорт — сколько Claude думает"></button>
           <div class="spacer"></div>
+          <button class="usage-ring" id="usageRing" hidden aria-label="Лимиты подписки" title="Лимиты подписки">
+            <svg viewBox="0 0 36 36"><circle class="u-bg" cx="18" cy="18" r="15"/><circle class="u-fg" id="usageArc" cx="18" cy="18" r="15"/></svg>
+            <span id="usageText"></span>
+          </button>
           <button class="send" id="sendBtn" aria-label="Отправить">
             <svg class="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
             <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
@@ -103,7 +107,9 @@
 
 <section class="sheet" id="tokenSheet" hidden aria-label="Токен">
   <div class="sheet-grip"></div>
-  <h2>Токен Claude</h2>
+  <h2>Вход</h2>
+  <div class="seg" id="tokTabs"><button data-tab="claude">Claude</button><button data-tab="gemini">Gemini</button></div>
+  <div id="tokClaude">
   <p class="muted">Токен подписки, чтобы Claude Code работал без входа через браузер. Хранится только на этом телефоне, в Termux (<code>~/.claude-mobile/token</code>).</p>
   <div class="token-status" id="tokenStatus"></div>
   <label class="field">
@@ -127,6 +133,44 @@
     <p class="muted">Токен — это доступ к твоей подписке. Никому его не передавай и не вшивай в сборки.</p>
   </details>
   <button class="btn danger ghost" id="tokenDelete">Удалить токен</button>
+  </div>
+  <div id="tokGemini" hidden>
+    <p class="muted">Gemini CLI от Google — второй движок. Вход аккаунтом Google: работают и бесплатный уровень, и подписка Google AI Pro / Ultra. Вход хранится только на этом телефоне.</p>
+    <div class="token-status" id="gemStatus"></div>
+    <div id="gemInstallBox">
+      <button class="btn primary wide" id="gemInstall">Установить Gemini CLI</button>
+      <p class="muted small">Скачает Node.js 22 и @google/gemini-cli (~150 МБ). Занимает пару минут.</p>
+    </div>
+    <pre class="syslog" id="gemLog" hidden></pre>
+    <div id="gemLoginBox" hidden>
+      <button class="btn primary wide" id="gemLogin">Войти через Google</button>
+      <div id="gemFlow" hidden>
+        <div class="gem-step" id="gemStep"></div>
+        <div class="row-btns" id="gemUrlBtns"><button class="btn" id="gemOpenUrl">Открыть ссылку</button><button class="btn" id="gemCopyUrl">Копировать ссылку</button></div>
+        <label class="field" id="gemCodeField"><span>Код со страницы Google</span>
+          <input id="gemCode" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="4/0Ab…"></label>
+        <div class="row-btns" id="gemCodeBtns"><button class="btn" id="gemPasteCode">Вставить из буфера</button><button class="btn primary" id="gemSendCode">Отправить код</button></div>
+        <button class="btn ghost" id="gemCancel">Отменить вход</button>
+      </div>
+      <pre class="syslog err" id="gemErr" hidden></pre>
+    </div>
+    <button class="btn primary wide" id="gemUse" hidden>Отвечать через Gemini</button>
+    <details class="help" id="gemKeyBox">
+      <summary>Ключ Gemini API вместо входа</summary>
+      <p class="muted">Ключ из aistudio.google.com/apikey. Пока он сохранён, Gemini работает по ключу, а не по аккаунту Google.</p>
+      <div class="token-input"><input id="gemKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…"></div>
+      <div class="row-btns"><button class="btn" id="gemKeyDel">Удалить ключ</button><button class="btn primary" id="gemKeySave">Сохранить ключ</button></div>
+    </details>
+    <details class="help">
+      <summary>Если не работает</summary>
+      <ol>
+        <li>«Регион не поддерживается» — включи VPN на телефоне и повтори.</li>
+        <li>Спрашивать разрешения в приложении Gemini пока не умеет. В режимах «Спрашивать» и «Правки» он может отказаться запускать команды на телефоне — для полной работы выбери «Без вопросов».</li>
+        <li>Команды /compact и агенты есть только у Claude.</li>
+      </ol>
+    </details>
+    <button class="btn danger ghost" id="gemLogout" hidden>Выйти из Google</button>
+  </div>
 </section>
 
 <section class="sheet" id="settingsSheet" hidden aria-label="Настройки">

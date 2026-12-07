@@ -31,4 +31,6 @@ process.env.CM_ANDROID_API = 'http://127.0.0.1:' + API_PORT;
 process.env.CM_ANDROID_TOKEN = TOKEN;
 process.env.CM_STORAGE = '1';
 process.env.CM_CLAUDE = path.join(__dirname, 'mock-claude.js');
+process.env.CM_GEMINI = path.join(process.env.CM_HOME, 'gemini-bin.js'); // появляется после «установки»
+process.env.CM_GEMINI_INSTALL = path.join(__dirname, 'mock-install-gemini.js');
 require('../server.js');

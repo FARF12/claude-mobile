@@ -244,6 +244,7 @@ code { font-family: var(--mono); font-size: .88em; background: var(--surface); p
 .menu {
   position: fixed; z-index: 70; min-width: 220px; max-width: calc(100vw - 20px); background: #2f2f2c; border: 1px solid var(--border);
   border-radius: 13px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,.4); animation: pop .12s ease-out;
+  max-height: min(72vh, 620px); overflow-y: auto; overscroll-behavior: contain;
 }
 .menu button { display: flex; width: 100%; text-align: left; flex-direction: column; padding: 8px 11px; border-radius: 9px; font-size: 14.5px; }
 .menu button small { color: var(--faint); font-size: 12px; }
@@ -306,3 +307,31 @@ code { font-family: var(--mono); font-size: .88em; background: var(--surface); p
 .subs .srow .tname { flex: none; }
 .subs .srow .targ { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .subs .tstate { transform: scale(.85); }
+
+/* список моделей, эффорт, лимиты */
+.menu .mhead { padding: 9px 11px 3px; font-size: 11px; letter-spacing: .07em; text-transform: uppercase; color: var(--faint); }
+.menu .ml { display: flex; align-items: center; gap: 8px; }
+.edot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--c); box-shadow: 0 0 7px var(--c); flex: none; }
+.edot.none { background: transparent; border: 1.6px solid #8b8881; box-shadow: none; }
+.chip.effort { display: inline-grid; place-items: center; width: 30px; height: 28px; padding: 0; flex: none; }
+.prov { display: inline-block; width: 8px; height: 8px; border-radius: 2px; transform: rotate(45deg); margin: 0 6px 1px 1px; vertical-align: middle; }
+.prov.gem { background: linear-gradient(135deg, #4c8df6, #b86ef2); }
+.usage-ring { position: relative; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 50%; flex: none; color: var(--muted); }
+.usage-ring svg { position: absolute; inset: 0; width: 34px; height: 34px; transform: rotate(-90deg); fill: none; stroke-width: 3; }
+.usage-ring .u-bg { stroke: var(--border); }
+.usage-ring .u-fg { stroke: #8fb573; stroke-linecap: round; stroke-dasharray: 0 94.25; transition: stroke-dasharray .3s; }
+.usage-ring span { font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.usage-ring.mid .u-fg { stroke: #e0b35a; }
+.usage-ring.high .u-fg { stroke: #e06c5f; }
+.usage-ring.high { color: #f0b49f; }
+.usage-ring:active { background: var(--surface-2); }
+.menu .info .bar i.mid { background: #e0b35a; } .menu .info .bar i.low { background: #8fb573; }
+
+/* вход: вкладки Claude / Gemini */
+.seg { display: flex; gap: 4px; padding: 3px; background: var(--bg); border: 1px solid var(--border); border-radius: 11px; margin: 8px 0 12px; }
+.seg button { flex: 1; padding: 7px 0; border-radius: 8px; font-size: 14px; color: var(--muted); }
+.seg button.on { background: var(--surface-2); color: var(--text); }
+.btn.wide { width: 100%; margin: 10px 0 4px; flex: none; display: block; }
+.gem-step { font-size: 14px; line-height: 1.5; margin: 10px 0 4px; display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
+.spin-i { display: inline-block; width: 12px; height: 12px; margin-top: 4px; border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
+.syslog.err { color: #f3b8b0; border-color: rgba(224,108,95,.45); }

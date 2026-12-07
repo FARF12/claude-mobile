@@ -27,7 +27,8 @@ const ctxFile = path.join(os.tmpdir(), 'mock-ctx-' + session.replace(/[^a-z0-9-]
 let ctx = +(fs.existsSync(ctxFile) ? fs.readFileSync(ctxFile, 'utf8') : 0) || 12000;
 const saveCtx = () => fs.writeFileSync(ctxFile, String(ctx));
 const usage = () => ({ input_tokens: 4, cache_creation_input_tokens: 1500, cache_read_input_tokens: ctx, output_tokens: 300 });
-const result = (text, t0) => out({ type: 'result', subtype: 'success', is_error: false, result: text, session_id: session, duration_ms: Date.now() - t0, num_turns: 2, total_cost_usd: 0, modelUsage: { 'mock-model': { contextWindow: 200000 } } });
+const result = (text, t0) => (out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', utilization: Math.min(0.97, ctx / 120000), resetsAt: Math.floor(Date.now() / 1000) + 3 * 3600 } }),
+  out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', rateLimitType: 'seven_day', utilization: 0.18, resetsAt: Math.floor(Date.now() / 1000) + 4 * 86400 } }), out({ type: 'result', subtype: 'success', is_error: false, result: text, session_id: session, duration_ms: Date.now() - t0, num_turns: 2, total_cost_usd: 0, modelUsage: { 'mock-model': { contextWindow: 200000 } } }));
 
 async function streamText(text) {
   out({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });

@@ -12,20 +12,41 @@
     { id: 'bypassPermissions', label: 'Без вопросов', short: 'Без вопр.', hint: 'Делает всё сам — осторожно' },
     { id: 'dontAsk', label: 'Не спрашивать', short: 'Запрет', hint: 'Всё, что требует разрешения, запрещено' },
   ];
-  const MODELS = [
-    { id: '', label: 'По умолчанию', hint: 'Как настроено в Claude Code' },
-    { id: 'opus', label: 'Opus', hint: 'Самая сильная' },
-    { id: 'sonnet', label: 'Sonnet', hint: 'Быстрее и экономнее' },
-    { id: 'haiku', label: 'Haiku', hint: 'Самая быстрая' },
+  const CLAUDE_MODELS = [
+    { id: '', label: 'По умолчанию', short: 'Модель', hint: 'Как настроено в Claude Code' },
+    { id: 'claude-fable-5-2', label: 'Fable 5.2', hint: 'claude-fable-5-2 · новейшая и самая сильная' },
+    { id: 'claude-opus-5-5', label: 'Opus 5.5', hint: 'claude-opus-5-5 · для сложных задач' },
+    { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', hint: 'claude-sonnet-5-5 · быстрее и экономнее' },
+    { id: 'claude-haiku-5-5', label: 'Haiku 5.5', hint: 'claude-haiku-5-5 · самая быстрая' },
+  ];
+  const CLAUDE_OLD = [
+    { id: 'claude-opus-4-8', label: 'Opus 4.8', hint: 'claude-opus-4-8' },
+    { id: 'claude-opus-4-7', label: 'Opus 4.7', hint: 'claude-opus-4-7' },
+    { id: 'claude-opus-4-6', label: 'Opus 4.6', hint: 'claude-opus-4-6' },
+    { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', hint: 'claude-sonnet-4-6' },
+    { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5', hint: 'claude-sonnet-4-5' },
+    { id: 'claude-haiku-4-5', label: 'Haiku 4.5', hint: 'claude-haiku-4-5' },
+  ];
+  const CLAUDE_ALIASES = { opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku', fable: 'Fable' };
+  const GEMINI_MODELS = [
+    { id: '', label: 'Gemini · авто', short: 'Gemini', hint: 'Gemini CLI сам выбирает Pro или Flash' },
+    { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', short: '3.1 Pro', hint: 'gemini-3.1-pro-preview · самая сильная, превью' },
+    { id: 'gemini-3-pro-preview', label: 'Gemini 3 Pro', short: '3 Pro', hint: 'gemini-3-pro-preview · превью' },
+    { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash', short: '3 Flash', hint: 'gemini-3-flash-preview · быстрая, превью' },
+    { id: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash-Lite', short: '3.1 Lite', hint: 'gemini-3.1-flash-lite-preview · самая лёгкая' },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', short: '2.5 Pro', hint: 'gemini-2.5-pro' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', short: '2.5 Flash', hint: 'gemini-2.5-flash' },
+    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', short: '2.5 Lite', hint: 'gemini-2.5-flash-lite' },
   ];
   const EFFORTS = [
-    { id: '', label: 'Эффорт: обычный', hint: 'Как настроено в Claude Code' },
-    { id: 'low', label: 'Эффорт: низкий', hint: 'Быстро и дёшево, мало раздумий' },
-    { id: 'medium', label: 'Эффорт: средний', hint: '' },
-    { id: 'high', label: 'Эффорт: высокий', hint: 'Думает тщательнее' },
-    { id: 'xhigh', label: 'Эффорт: очень высокий', hint: 'Для сложных задач' },
-    { id: 'max', label: 'Эффорт: максимум', hint: 'Долго и дорого по лимитам' },
+    { id: '', label: 'Обычный', color: '', hint: 'Как настроено в Claude Code' },
+    { id: 'low', label: 'Низкий', color: '#6fbf73', hint: 'low · быстро и дёшево, мало раздумий' },
+    { id: 'medium', label: 'Средний', color: '#4fb3c9', hint: 'medium' },
+    { id: 'high', label: 'Высокий', color: '#e0b35a', hint: 'high · думает тщательнее' },
+    { id: 'xhigh', label: 'Очень высокий', color: '#e8874f', hint: 'xhigh · для сложных задач' },
+    { id: 'max', label: 'Максимум', color: '#e5534b', hint: 'max · долго и дорого по лимитам' },
   ];
+  const edot = (e) => `<i class="edot${e.color ? '' : ' none'}" style="--c:${e.color || 'transparent'}"></i>`;
   const SUGGEST = [
     'Сколько свободного места на телефоне и что занимает больше всего?',
     'Покажи последние 10 фото в DCIM с размерами',
@@ -36,8 +57,9 @@
   const S = {
     chats: [], currentId: null, chat: null, running: new Set(), pending: new Map(),
     settings: {}, token: { kind: 'none' }, engine: { ok: false }, live: '', status: '', connected: false, android: false,
-    agents: [], draftAgent: '', attach: [],
+    agents: [], draftAgent: '', attach: [], usage: {}, gemini: {}, gemSeq: 0, gemLog: '', tokTab: 'claude',
   };
+  const isGem = () => S.settings.provider === 'gemini';
   const isTouch = matchMedia('(pointer: coarse)').matches;
 
   // ---------- API ----------
@@ -107,6 +129,18 @@
       S.execId = null; $('#consoleRun').textContent = 'Пуск';
     });
     es.addEventListener('settings', (e) => { const d = JSON.parse(e.data); S.settings = d.settings; S.engine = d.engine; renderChips(); renderSideStatus(); });
+    es.addEventListener('usage', (e) => { S.usage = JSON.parse(e.data) || {}; renderUsage(); });
+    es.addEventListener('gemini', (e) => { S.gemSeq++; S.gemini = JSON.parse(e.data); fillGemini(); renderChips(); });
+    es.addEventListener('gemini-login', (e) => {
+      S.gemSeq++;
+      const L = JSON.parse(e.data);
+      const was = (S.gemini.login || {}).state;
+      S.gemini.login = L;
+      if (L.state === 'ok' && was !== 'ok') toast('Вход в Gemini выполнен');
+      fillGemini();
+    });
+    es.addEventListener('gemini-install', (e) => { S.gemLog = (S.gemLog + JSON.parse(e.data).data).slice(-6000); fillGemini(); });
+    es.addEventListener('gemini-install-done', (e) => { const d = JSON.parse(e.data); toast(d.code === 0 ? 'Gemini CLI установлен' : 'Установка не удалась (код ' + d.code + ') — смотри журнал', 4000); });
     es.onerror = () => setConn(false);
   }
   function vibrate() { try { navigator.vibrate && navigator.vibrate(30); } catch {} }
@@ -114,12 +148,13 @@
 
   function applyState(st) {
     S.chats = st.chats; S.settings = st.settings; S.token = st.token; S.engine = st.engine; S.android = st.android;
-    S.embedded = !!st.embedded; S.storage = st.storage;
+    S.embedded = !!st.embedded; S.storage = st.storage; S.usage = st.usage || {}; S.gemini = st.gemini || {};
     S.running = new Set(st.chats.filter((c) => c.running).map((c) => c.id));
     S.pending = new Map((st.pending || []).map((p) => [p.id, p]));
     $('#aboutLine').textContent = `Мост ${st.version} · ${st.embedded ? 'встроенный Linux' : st.android ? 'Android (Termux)' : 'ПК (отладка)'}`;
     renderChats(); renderChips(); renderSideStatus(); renderSend();
     if (!S.currentId) renderMessages(true);
+    if (!$('#tokenSheet').hidden) fillToken();
   }
   function upsertChat(c) {
     const i = S.chats.findIndex((x) => x.id === c.id);
@@ -190,12 +225,76 @@
     const chip = $('#modeChip');
     chip.textContent = m.short || m.label;
     chip.classList.toggle('hot', m.id === 'bypassPermissions');
-    const md = MODELS.find((x) => x.id === (S.settings.model || '')) || { label: S.settings.model };
-    $('#modelChip').textContent = md.id === '' ? 'Модель' : md.label;
+    const gem = isGem();
+    let ml;
+    if (gem) {
+      const g = GEMINI_MODELS.find((x) => x.id === (S.settings.geminiModel || ''));
+      ml = g ? g.short : S.settings.geminiModel;
+    } else {
+      const id = S.settings.model || '';
+      const c = [...CLAUDE_MODELS, ...CLAUDE_OLD].find((x) => x.id === id);
+      ml = c ? c.short || c.label : CLAUDE_ALIASES[id] || id;
+    }
+    $('#modelChip').innerHTML = (gem ? '<i class="prov gem"></i>' : '') + esc(ml);
     const ef = EFFORTS.find((x) => x.id === (S.settings.effort || '')) || EFFORTS[0];
-    $('#effortChip').textContent = ef.id ? '⚡ ' + ef.id : '⚡ эффорт';
-    $('#effortChip').classList.toggle('hot', ef.id === 'max');
+    const ec = $('#effortChip');
+    ec.className = 'chip effort';
+    ec.innerHTML = edot(ef);
+    ec.title = 'Эффорт: ' + ef.label.toLowerCase();
+    ec.hidden = gem;
+    $('#agentsTop').hidden = gem;
+    $('#input').placeholder = gem ? 'Напиши Gemini…' : 'Напиши Claude…';
+    renderAgentBar();
+    renderUsage();
+    const hk = (gem ? 'g' : 'c') + (gem && gemReady() ? '1' : '0');
+    if (S.heroKey !== hk) { S.heroKey = hk; if (!S.currentId && S.connected) renderMessages(true); }
   }
+
+  // ---------- лимиты подписки (rate_limit_event из Claude Code) ----------
+  const U_LABEL = { five_hour: '5 часов', seven_day: 'Неделя', seven_day_opus: 'Неделя · Opus', seven_day_sonnet: 'Неделя · Sonnet' };
+  const U_ORDER = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'];
+  function usageRows() {
+    const now = Date.now();
+    return Object.entries(S.usage || {}).filter(([, v]) => v && typeof v === 'object').map(([k, v]) => {
+      const reset = v.resetsAt ? (v.resetsAt < 1e12 ? v.resetsAt * 1000 : v.resetsAt) : 0;
+      const expired = !!reset && reset < now;
+      let pct = typeof v.utilization === 'number' ? (v.utilization <= 1 ? v.utilization * 100 : v.utilization) : null;
+      if (expired) pct = 0;
+      return { k, label: U_LABEL[k] || k, pct: pct == null ? null : Math.min(100, Math.round(pct)), reset: expired ? 0 : reset, status: expired ? 'allowed' : v.status, at: v.at };
+    }).sort((a, b) => (U_ORDER.indexOf(a.k) + 1 || 99) - (U_ORDER.indexOf(b.k) + 1 || 99));
+  }
+  function fmtLeft(t) {
+    let m = Math.max(1, Math.round((t - Date.now()) / 60000));
+    const d = Math.floor(m / 1440); m -= d * 1440;
+    const h = Math.floor(m / 60); m -= h * 60;
+    return 'через ' + (d ? d + ' дн ' + (h ? h + ' ч' : '') : h ? h + ' ч ' + (m ? m + ' мин' : '') : m + ' мин').trim();
+  }
+  const U_STATUS = { allowed: 'в норме', allowed_warning: 'близко к лимиту', rejected: 'лимит исчерпан' };
+  function renderUsage() {
+    const b = $('#usageRing');
+    const rows = usageRows();
+    const main = rows.find((r) => r.k === 'five_hour') || rows[0];
+    if (!main || isGem()) { b.hidden = true; return; }
+    b.hidden = false;
+    const rejected = rows.some((r) => r.status === 'rejected');
+    const warn = rows.some((r) => r.status === 'allowed_warning');
+    const v = main.pct == null ? (rejected ? 100 : 0) : main.pct;
+    $('#usageArc').style.strokeDasharray = `${(94.25 * v) / 100} 94.25`;
+    $('#usageText').textContent = main.pct == null ? (rejected ? '!' : '·') : main.pct;
+    b.className = 'usage-ring' + (rejected || v >= 90 ? ' high' : warn || v >= 70 ? ' mid' : '');
+    b.title = 'Лимит за 5 часов: ' + (main.pct == null ? U_STATUS[main.status] || '—' : main.pct + '%');
+  }
+  setInterval(renderUsage, 60000);
+  $('#usageRing').onclick = () => {
+    const rows = usageRows();
+    const last = Math.max(0, ...rows.map((r) => r.at || 0));
+    openMenu($('#usageRing'), [
+      { head: 'Лимиты подписки Claude' },
+      ...rows.map((r) => ({ info: `${esc(r.label)}: <b>${r.pct == null ? esc(U_STATUS[r.status] || r.status || '—') : r.pct + '%'}</b>${r.reset ? ' · сброс ' + fmtLeft(r.reset) : ''}` +
+        (r.pct != null ? `<div class="bar"><i class="${r.pct >= 90 ? '' : r.pct >= 70 ? 'mid' : 'low'}" style="width:${r.pct}%"></i></div>` : '') })),
+      { info: '<span class="small">Обновляется после каждого ответа Claude' + (last ? ' · данные от ' + new Date(last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '') + '</span>' },
+    ], () => {});
+  };
   function renderSideStatus() {
     const pill = $('#tokenPill');
     const k = S.token.kind;
@@ -317,6 +416,10 @@
   }
   function hero() {
     let warn = '';
+    if (isGem()) {
+      if (!gemReady()) warn = `<div class="warnbox">Gemini ещё не подключён. <button data-open="token">Подключить</button></div>`;
+      return `<div class="hero"><img src="icon.svg" alt=""><h1>${greeting()}</h1><p>Gemini CLI на этом телефоне</p>${warn}<div class="suggest">${SUGGEST.map((s) => `<button data-suggest>${esc(s)}</button>`).join('')}</div></div>`;
+    }
     if (!S.engine.ok) warn = `<div class="warnbox">Движок не готов: ${esc(S.engine.detail || 'Claude Code не найден')}. <button data-open="settings">Настройки</button></div>`;
     else if (S.token.kind === 'none' && S.android) warn = `<div class="warnbox">Токен не задан. Без него Claude Code попросит войти. <button data-open="token">Вставить токен</button></div>`;
     return `<div class="hero"><img src="icon.svg" alt=""><h1>${greeting()}</h1><p>Claude Code на этом телефоне</p>${warn}<div class="suggest">${SUGGEST.map((s) => `<button data-suggest>${esc(s)}</button>`).join('')}</div></div>`;
@@ -402,6 +505,7 @@
     const c = (S.chat && S.chat.context) || {};
     const pct = c.used == null ? 0 : Math.min(100, Math.round((c.used / (c.window || 200000)) * 100));
     const auto = S.settings.autoCompact !== false;
+    if (isGem()) return openMenu($('#ctxPill'), [{ info: 'Сейчас отвечает Gemini. Контекст и сжатие (/compact) — это про чаты Claude; переключись на модель Claude, чтобы ими управлять.' }], () => {});
     const info = c.used == null
       ? (c.compacted ? 'Контекст только что сжат — размер будет виден после следующего ответа' : 'Размер контекста появится после первого ответа')
       : `Контекст: <b>${fmtK(c.used)}</b> из ${fmtK(c.window || 200000)} токенов (${pct}%)<div class="bar"><i style="width:${pct}%"></i></div>`;
@@ -439,7 +543,7 @@
       '</div></div>').join('');
   }
   function renderAgentBar() {
-    const a = currentAgent();
+    const a = isGem() ? '' : currentAgent();
     $('#agentBar').hidden = !a;
     $('#agentBarName').textContent = a;
   }
@@ -472,7 +576,8 @@
   // ---------- меню и листы ----------
   function openMenu(anchor, items, onPick) {
     const menu = $('#popMenu');
-    menu.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : it.info ? `<div class="info">${it.info}</div>` : `<button data-i="${i}" class="${it.sel ? 'sel' : ''} ${it.danger ? 'danger' : ''}">${esc(it.label)}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</button>`).join('');
+    menu.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : it.head ? `<div class="mhead">${esc(it.head)}</div>` : it.info ? `<div class="info">${it.info}</div>` : `<button data-i="${i}" class="${it.sel ? 'sel' : ''} ${it.danger ? 'danger' : ''}"><span class="ml">${it.dot || ''}${esc(it.label)}</span>${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</button>`).join('');
+    menu.scrollTop = 0;
     menu.hidden = false;
     const r = anchor.getBoundingClientRect();
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
@@ -506,12 +611,82 @@
   function anySheetOpen() { return [...document.querySelectorAll('.sheet')].some((s) => !s.hidden); }
 
   function fillToken() {
+    for (const b of document.querySelectorAll('#tokTabs button')) b.classList.toggle('on', b.dataset.tab === S.tokTab);
+    $('#tokClaude').hidden = S.tokTab !== 'claude';
+    $('#tokGemini').hidden = S.tokTab !== 'gemini';
+    fillGemini();
     const k = S.token.kind;
     const label = k === 'oauth' ? 'Токен подписки' : k === 'apikey' ? 'Ключ API (тратит кредиты API)' : k === 'unknown' ? 'Токен неизвестного вида' : 'Токен не задан';
     $('#tokenStatus').innerHTML = `<span class="dot ${k === 'none' ? 'bad' : 'ok'}"></span><div><div>${label}</div>${S.token.masked ? `<code>${esc(S.token.masked)}</code>` : '<span class="muted small">Claude Code будет использовать свой вход, если он есть</span>'}</div>`;
     $('#tokenDelete').hidden = k === 'none';
     $('#tokenInput').value = '';
   }
+  function gemReady() { const g = S.gemini || {}, a = g.auth || {}; return !!(g.installed && (a.apiKey || a.google)); }
+  function fillGemini() {
+    if ($('#tokenSheet').hidden) return;
+    const g = S.gemini || {}, a = g.auth || {}, L = g.login || { state: 'idle' };
+    const ready = gemReady();
+    const authLine = a.apiKey ? 'По ключу API ' + (a.keyMasked || '') : a.google ? 'Вход Google' + (a.account ? ': ' + a.account : '') : 'Вход не выполнен';
+    $('#gemStatus').innerHTML = `<span class="dot ${ready ? 'ok' : 'bad'}"></span><div><div>${g.installing ? 'Gemini CLI ставится…' : g.installed ? 'Gemini CLI установлен' : 'Gemini CLI не установлен'}</div><span class="muted small">${esc(g.installed ? authLine : 'Его нужно поставить один раз')}</span></div>`;
+    $('#gemInstallBox').hidden = !!g.installed && !g.installing;
+    $('#gemInstall').disabled = !!g.installing;
+    $('#gemInstall').textContent = g.installing ? 'Ставлю…' : 'Установить Gemini CLI';
+    const log = $('#gemLog');
+    log.hidden = !S.gemLog || (!!g.installed && !g.installing);
+    if (log.textContent !== S.gemLog) { log.textContent = S.gemLog; log.scrollTop = log.scrollHeight; }
+    $('#gemLoginBox').hidden = !g.installed;
+    const active = ['starting', 'need-code', 'checking'].includes(L.state);
+    const lb = $('#gemLogin');
+    lb.hidden = active;
+    lb.textContent = a.google ? 'Войти заново' : 'Войти через Google';
+    lb.className = 'btn wide' + (a.google || a.apiKey ? '' : ' primary');
+    $('#gemFlow').hidden = !active;
+    $('#gemStep').innerHTML = L.state === 'starting' ? '<i class="spin-i"></i><span>Запускаю Gemini CLI…</span>'
+      : L.state === 'checking' ? '<i class="spin-i"></i><span>Проверяю код…</span>'
+      : '<span><b>1.</b> Открой ссылку и войди в аккаунт Google (тот, где подписка).<br><b>2.</b> Google покажет код — скопируй его и вставь сюда.</span>';
+    const needCode = L.state === 'need-code';
+    $('#gemUrlBtns').hidden = !needCode;
+    $('#gemCodeField').hidden = !needCode;
+    $('#gemCodeBtns').hidden = !needCode;
+    $('#gemErr').hidden = L.state !== 'error';
+    $('#gemErr').textContent = L.state === 'error' ? 'Вход не удался:\n' + (L.error || '') : '';
+    $('#gemUse').hidden = !ready || isGem();
+    $('#gemLogout').hidden = !a.google;
+    $('#gemKeyDel').hidden = !a.apiKey;
+  }
+  function openToken(tab) { S.tokTab = tab || (isGem() ? 'gemini' : 'claude'); openSheet('#tokenSheet'); }
+  async function gemCall(method, url, body) {
+    // события моста приходят раньше ответа — если что-то пришло за время запроса, ответ уже устарел
+    const seq = S.gemSeq;
+    try { const r = await api(method, url, body); if (seq === S.gemSeq) S.gemini = r; fillGemini(); renderChips(); return true; } catch (e) { toast(e.message, 4000); return false; }
+  }
+  $('#tokTabs').onclick = (e) => { const b = e.target.closest('button[data-tab]'); if (b) { S.tokTab = b.dataset.tab; fillToken(); } };
+  $('#gemInstall').onclick = () => { S.gemLog = ''; gemCall('POST', '/api/gemini/install'); };
+  $('#gemLogin').onclick = () => gemCall('POST', '/api/gemini/login');
+  $('#gemCancel').onclick = () => gemCall('POST', '/api/gemini/cancel');
+  $('#gemOpenUrl').onclick = () => {
+    const u = ((S.gemini || {}).login || {}).url;
+    if (!u) return;
+    if (window.CMAndroid && CMAndroid.openUrl) CMAndroid.openUrl(u); else window.open(u, '_blank', 'noopener');
+  };
+  $('#gemCopyUrl').onclick = () => { const u = ((S.gemini || {}).login || {}).url; if (u) writeClipboard(u).then(() => toast('Ссылка скопирована'), () => {}); };
+  $('#gemPasteCode').onclick = async () => { try { $('#gemCode').value = (await readClipboard()).trim(); } catch (e) { toast(e.message); } };
+  $('#gemSendCode').onclick = async () => {
+    const code = $('#gemCode').value.trim();
+    if (!code) return toast('Вставь код со страницы Google');
+    if (await gemCall('POST', '/api/gemini/code', { code })) $('#gemCode').value = '';
+  };
+  $('#gemKeySave').onclick = async () => {
+    const key = $('#gemKey').value.trim();
+    if (!key) return toast('Вставь ключ');
+    if (await gemCall('POST', '/api/gemini/key', { key })) { $('#gemKey').value = ''; toast('Ключ сохранён'); }
+  };
+  $('#gemKeyDel').onclick = () => { if (confirm('Удалить ключ Gemini API?')) gemCall('DELETE', '/api/gemini/key'); };
+  $('#gemLogout').onclick = () => { if (confirm('Выйти из аккаунта Google в Gemini?')) gemCall('POST', '/api/gemini/logout'); };
+  $('#gemUse').onclick = async () => {
+    try { const st = await api('POST', '/api/settings', { provider: 'gemini' }); S.settings = st.settings; renderChips(); closeSheets(); toast('Дальше отвечает Gemini — сменить можно в списке моделей'); } catch (e) { toast(e.message); }
+  };
+
   function fillSettings() {
     const e = S.engine;
     const modeName = S.embedded ? 'встроенный Linux' : e.mode === 'proot' ? 'proot-distro' : 'напрямую';
@@ -568,7 +743,7 @@
   $('#scrim').onclick = closeSide;
   $('#newChat').onclick = newChatView;
   $('#newChatTop').onclick = newChatView;
-  $('#openToken').onclick = () => openSheet('#tokenSheet');
+  $('#openToken').onclick = () => openToken();
   $('#openSettings').onclick = () => openSheet('#settingsSheet');
   $('#sheetScrim').onclick = closeSheets;
 
@@ -602,17 +777,39 @@
     });
   };
 
-  $('#modeChip').onclick = () => openMenu($('#modeChip'), MODES.map((m) => ({ ...m, sel: m.id === S.settings.permissionMode })), async (it) => {
+  $('#modeChip').onclick = () => openMenu($('#modeChip'), [
+    ...(isGem() ? [{ info: 'Gemini не умеет спрашивать разрешения в приложении: в «Спрашивать» и «Правки» он может отказаться запускать команды. Для полной работы — <b>«Без вопросов»</b>.' }, '-'] : []),
+    ...MODES.map((m) => ({ ...m, sel: m.id === S.settings.permissionMode })),
+  ], async (it) => {
     try { const st = await api('POST', '/api/settings', { permissionMode: it.id }); S.settings = st.settings; renderChips(); } catch (e) { toast(e.message); }
   });
-  $('#effortChip').onclick = () => openMenu($('#effortChip'), EFFORTS.map((m) => ({ ...m, sel: m.id === (S.settings.effort || '') })), async (it) => {
+  $('#effortChip').onclick = () => openMenu($('#effortChip'), [{ head: 'Эффорт — сколько Claude думает' }, ...EFFORTS.map((m) => ({ ...m, dot: edot(m), sel: m.id === (S.settings.effort || '') }))], async (it) => {
     try { const st = await api('POST', '/api/settings', { effort: it.id }); S.settings = st.settings; renderChips(); } catch (e) { toast(e.message); }
   });
-  $('#modelChip').onclick = () => openMenu($('#modelChip'), [...MODELS.map((m) => ({ ...m, sel: m.id === (S.settings.model || '') })), '-', { id: '__custom', label: 'Другая…', hint: 'Полное имя модели' }], async (it) => {
-    let model = it.id;
-    if (model === '__custom') { model = prompt('Имя модели', S.settings.model || ''); if (model == null) return; model = model.trim(); }
-    try { const st = await api('POST', '/api/settings', { model }); S.settings = st.settings; renderChips(); } catch (e) { toast(e.message); }
-  });
+  $('#modelChip').onclick = () => {
+    const gem = isGem();
+    const cm = S.settings.model || '', gm = S.settings.geminiModel || '';
+    const c = (m) => ({ ...m, prov: 'claude', sel: !gem && m.id === cm });
+    const g = (m) => ({ ...m, prov: 'gemini', sel: gem && m.id === gm });
+    const gNote = !(S.gemini || {}).installed ? ' — нужно установить' : !gemReady() ? ' — нужен вход' : '';
+    openMenu($('#modelChip'), [
+      { head: 'Claude' }, ...CLAUDE_MODELS.map(c),
+      { head: 'Claude — прошлые версии' }, ...CLAUDE_OLD.map(c),
+      { head: 'Gemini' + gNote }, ...GEMINI_MODELS.map(g),
+      '-', { id: '__custom', label: 'Другая…', hint: 'Полное имя модели ' + (gem ? 'Gemini' : 'Claude') },
+    ], async (it) => {
+      let body;
+      if (it.id === '__custom') {
+        const v = prompt('Имя модели ' + (gem ? 'Gemini' : 'Claude'), gem ? gm : cm);
+        if (v == null) return;
+        body = gem ? { provider: 'gemini', geminiModel: v.trim() } : { provider: 'claude', model: v.trim() };
+      } else body = it.prov === 'gemini' ? { provider: 'gemini', geminiModel: it.id } : { provider: 'claude', model: it.id };
+      try {
+        const st = await api('POST', '/api/settings', body); S.settings = st.settings; renderChips();
+        if (body.provider === 'gemini' && !gemReady()) { toast('Сначала подключи Gemini'); openToken('gemini'); }
+      } catch (e) { toast(e.message); }
+    });
+  };
 
   $('#sendBtn').onclick = () => (S.currentId && S.running.has(S.currentId) ? stop() : send());
   // /compact, набранный руками, тоже работает — это обычная команда Claude Code
@@ -628,7 +825,7 @@
     const sug = t.closest('[data-suggest]');
     if (sug) { $('#input').value = sug.textContent; autosize(); $('#input').focus(); return; }
     const op = t.closest('[data-open]');
-    if (op) return openSheet(op.dataset.open === 'token' ? '#tokenSheet' : '#settingsSheet');
+    if (op) return op.dataset.open === 'token' ? openToken() : openSheet('#settingsSheet');
     const cp = t.closest('[data-copy]');
     if (cp) { writeClipboard(cp.closest('pre').querySelector('code').textContent).then(() => toast('Скопировано'), () => toast('Не удалось скопировать')); return; }
     const cm = t.closest('[data-copymsg]');

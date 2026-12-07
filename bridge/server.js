@@ -32,7 +32,10 @@ const APP_COMPONENT = 'dev.claudemobile.app/.MainActivity';
 // Termux home внутри proot-distro с --termux-home виден как /root
 const TERMUX_HOME = '/data/data/com.termux/files/home';
 
-for (const d of [DATA, CHATS, RUNS]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+// Gemini CLI живёт со своим домом (GEMINI_CLI_HOME): вход, настройки и GEMINI.md моста — отдельно от чужих
+const GEM_HOME = path.join(DATA, 'gemini');
+const GEM_DIR = path.join(GEM_HOME, '.gemini');
+for (const d of [DATA, CHATS, RUNS, GEM_DIR]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
 
 function argValue(name) {
   const i = process.argv.indexOf(name);
@@ -71,6 +74,9 @@ const DEFAULT_SETTINGS = {
   model: '',              // '' = модель по умолчанию у Claude Code
   effort: '',             // '' = как настроено в Claude Code; иначе low | medium | high | xhigh | max
   autoCompact: true,      // false = DISABLE_AUTO_COMPACT=1
+  provider: 'claude',     // claude | gemini — кто отвечает в чатах
+  geminiModel: '',        // '' = как решит Gemini CLI
+  geminiPath: process.env.CM_GEMINI || 'gemini',
   permissionMode: 'manual',
   cwd: HOME,
   engine: 'auto',         // auto | proot | native
@@ -81,6 +87,9 @@ let settings = { ...DEFAULT_SETTINGS, ...readJson(secretFile('settings.json'), {
 if (EMBEDDED) { settings.engine = 'native'; settings.claudePath = DEFAULT_SETTINGS.claudePath; }
 function saveSettings() { writeJson(secretFile('settings.json'), settings); }
 
+function readSecret(name) {
+  try { return fs.readFileSync(secretFile(name), 'utf8').trim(); } catch { return ''; }
+}
 function readToken() {
   try { return fs.readFileSync(secretFile('token'), 'utf8').trim(); } catch { return ''; }
 }
@@ -197,6 +206,163 @@ function cleanEnv() {
   return env;
 }
 
+// ---------- Gemini CLI ----------
+const GEM_MODES = { manual: 'default', acceptEdits: 'auto_edit', auto: 'auto_edit', plan: 'plan', bypassPermissions: 'yolo', dontAsk: 'default' };
+const GEMINI_MD = () => {
+  let skill = '';
+  try { skill = fs.readFileSync(path.join(__dirname, 'skill', 'SKILL.md'), 'utf8').replace(/^---[\s\S]*?---\s*/, ''); } catch {}
+  return `# Claude Mobile: ты на Android-телефоне
+
+Тебя запустили из приложения Claude Mobile. Твоя оболочка — Ubuntu (proot) прямо в приложении.
+Ответы читают на маленьком экране: пиши коротко, без широких таблиц.
+Телефоном управляй MCP-сервером android: инструмент android (действия info, apps, launch, open, share, notify, toast, clipboard_get, clipboard_set) и android_shell (команды самого Android: getprop, ls /storage…).
+Файлы телефона — в /sdcard (если пользователь дал доступ). Перед удалением чего-либо в /sdcard спрашивай.
+
+${skill}`;
+};
+function geminiBin() {
+  const p = settings.geminiPath || 'gemini';
+  if (p.endsWith('.js')) return fs.existsSync(p) ? p : null;
+  if (path.isAbsolute(p)) return fs.existsSync(p) ? p : null;
+  return which(p);
+}
+function geminiAuth() {
+  const key = readSecret('gemini-key');
+  let files = [];
+  try { files = fs.readdirSync(GEM_DIR); } catch {}
+  const google = files.some((f) => /oauth_creds|credential|keychain/i.test(f));
+  let account = '';
+  try { account = (readJson(path.join(GEM_DIR, 'google_accounts.json'), {}) || {}).active || ''; } catch {}
+  return { apiKey: !!key, keyMasked: key ? maskToken(key) : '', google, account };
+}
+function writeGeminiConfig(forceOAuth) {
+  fs.mkdirSync(GEM_DIR, { recursive: true, mode: 0o700 });
+  const f = path.join(GEM_DIR, 'settings.json');
+  const cur = readJson(f, {}) || {};
+  cur.security = cur.security || {};
+  cur.security.auth = cur.security.auth || {};
+  cur.security.auth.selectedType = !forceOAuth && readSecret('gemini-key') ? 'gemini-api-key' : 'oauth-personal';
+  cur.mcpServers = cur.mcpServers || {};
+  cur.mcpServers.android = {
+    httpUrl: `http://${HOST}:${PORT}/mcp`,
+    headers: { Authorization: `Bearer ${MCP_TOKEN}`, 'X-CM-Run': 'gemini' },
+    timeout: 900000,
+    description: 'Телефон Android: инструменты android и android_shell',
+  };
+  writeJson(f, cur);
+  fs.writeFileSync(path.join(GEM_DIR, 'GEMINI.md'), GEMINI_MD());
+}
+function geminiEnv(forceOAuth) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_') || k.startsWith('ANTHROPIC_') || k.startsWith('GEMINI_') || k.startsWith('GOOGLE_')) continue;
+    if (k === 'CM_KEY' || k === 'CM_ANDROID_TOKEN') continue;
+    env[k] = v;
+  }
+  env.GEMINI_CLI_HOME = GEM_HOME;
+  env.GEMINI_FORCE_FILE_STORAGE = 'true';
+  env.NO_BROWSER = 'true';
+  env.CLAUDE_MOBILE = '1';
+  const key = readSecret('gemini-key');
+  if (key && !forceOAuth) env.GEMINI_API_KEY = key;
+  return env;
+}
+function geminiStatus() {
+  const bin = geminiBin();
+  if (!bin) return { ok: false, detail: 'Gemini CLI не установлен — меню «Токен» → Gemini → «Установить»' };
+  const a = geminiAuth();
+  if (!a.apiKey && !a.google) return { ok: false, detail: 'Нет входа в Gemini — меню «Токен» → Gemini → «Войти через Google»' };
+  return { ok: true, detail: bin };
+}
+function geminiHint(msg) {
+  const m = String(msg || '');
+  if (/location is not supported|not supported in your (country|region)|unsupported_country|FAILED_PRECONDITION.*location/i.test(m)) return m + '\nGemini не обслуживает эту сеть/регион: включи VPN на телефоне.';
+  if (/RESOURCE_EXHAUSTED|quota|rate limit|429/i.test(m)) return m + '\nЛимит Gemini на сейчас исчерпан — подожди или смени модель.';
+  if (/auth|login|credential|401|UNAUTHENTICATED|Manual authorization/i.test(m)) return m + '\nВойди заново: меню «Токен» → Gemini.';
+  return m;
+}
+const shq = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+const stripAnsi = (t) => String(t).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, '').replace(/\x1b[()][0-9A-Za-z]/g, '');
+
+// вход через Google: Gemini CLI пускает только в «настоящем» терминале, поэтому — через script (pty)
+let gLogin = null;
+function loginPublic(L) { return L ? { state: L.state, url: L.url, error: L.error || '' } : { state: 'idle', url: '' }; }
+function startGeminiLogin() {
+  if (gLogin && !gLogin.done) return gLogin;
+  const bin = geminiBin();
+  if (!bin) throw new Error('Gemini CLI не установлен');
+  writeGeminiConfig(true);
+  let proc;
+  const env = geminiEnv(true);
+  if (bin.endsWith('.js')) proc = spawn(process.execPath, [bin, '--login'], { cwd: HOME, env, windowsHide: true });
+  else {
+    const script = which('script');
+    if (!script) throw new Error('нет команды script (util-linux) — без неё вход не сделать');
+    const cmd = `${shq(bin)} -p ${shq('Ответь одним словом: готово')} -o text --skip-trust`;
+    proc = spawn(script, ['-q', '-e', '-c', cmd, '/dev/null'], { cwd: HOME, env });
+  }
+  const L = gLogin = { proc, url: '', state: 'starting', out: '', yn: false, done: false };
+  const onData = (d) => {
+    const t = stripAnsi(d.toString());
+    L.out = (L.out + t).slice(-8000);
+    if (!L.yn && /\[Y\/n\]/i.test(t)) { L.yn = true; try { proc.stdin.write('Y\r'); } catch {} }
+    if (!L.url) {
+      const m = L.out.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/);
+      if (m) { L.url = m[0]; L.state = 'need-code'; emit('gemini-login', loginPublic(L)); }
+    }
+  };
+  proc.stdout.on('data', onData);
+  proc.stderr.on('data', onData);
+  proc.stdin.on('error', () => {});
+  const timer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 10 * 60 * 1000);
+  proc.on('error', (e) => { L.out += '\n' + e.message; });
+  proc.on('close', (code) => {
+    clearTimeout(timer);
+    L.done = true;
+    const a = geminiAuth();
+    L.state = code === 0 || a.google ? 'ok' : 'error';
+    if (L.state === 'error') L.error = L.out.trim().split('\n').map((x) => x.trim()).filter((x) => x && !/accounts\.google\.com|Please visit|authorization code/i.test(x)).slice(-6).join('\n') || 'Gemini CLI завершился с кодом ' + code;
+    emit('gemini-login', loginPublic(L));
+    emit('gemini', geminiPublic());
+  });
+  emit('gemini-login', loginPublic(L));
+  return L;
+}
+function geminiPublic() {
+  return { installed: !!geminiBin(), auth: geminiAuth(), login: loginPublic(gLogin), installing: !!gInstall };
+}
+let gInstall = null;
+function startGeminiInstall() {
+  if (gInstall) return;
+  const script = process.env.CM_GEMINI_INSTALL || path.join(__dirname, 'install-gemini.sh');
+  if (!fs.existsSync(script)) throw new Error('нет скрипта установки ' + script);
+  const proc = script.endsWith('.js')
+    ? spawn(process.execPath, [script], { cwd: HOME, env: geminiEnv(), windowsHide: true })
+    : spawn('bash', [script], { cwd: HOME, env: geminiEnv() });
+  gInstall = proc;
+  const out = (d) => emit('gemini-install', { data: stripAnsi(d.toString()) });
+  proc.stdout.on('data', out);
+  proc.stderr.on('data', out);
+  proc.on('error', (e) => emit('gemini-install', { data: e.message + '\n' }));
+  proc.on('close', (code) => {
+    gInstall = null;
+    if (code === 0 && settings.geminiPath === 'gemini' && !which('gemini') && fs.existsSync('/usr/local/bin/gemini')) settings.geminiPath = '/usr/local/bin/gemini';
+    emit('gemini-install-done', { code });
+    emit('gemini', geminiPublic());
+  });
+}
+
+// ---------- лимиты подписки Claude (rate_limit_event из stream-json) ----------
+const USAGE_FILE = path.join(DATA, 'usage.json');
+let usage = readJson(USAGE_FILE, {}) || {};
+function updateUsage(i) {
+  if (!i || typeof i !== 'object') return;
+  const k = i.rateLimitType || 'other';
+  usage[k] = { ...i, at: Date.now() };
+  writeJson(USAGE_FILE, usage);
+  emit('usage', usage);
+}
+
 // ---------- вложения ----------
 function safeFileName(n) {
   const base = String(n || 'file').split(/[\\/]/).pop().replace(/[\x00-\x1f<>:"|?*]/g, '_').replace(/^\.+/, '').trim();
@@ -231,6 +397,7 @@ function promptWithFiles(text, files) {
 }
 
 function startRun(chat, text, files = []) {
+  const prov = settings.provider === 'gemini' ? 'gemini' : 'claude';
   const runId = crypto.randomBytes(8).toString('hex');
   const mcpFile = path.join(RUNS, runId + '.mcp.json');
   writeJson(mcpFile, {
@@ -257,7 +424,15 @@ function startRun(chat, text, files = []) {
   let proc;
   const mode = engineMode();
   try {
-    if (mode === 'proot') {
+    if (prov === 'gemini') {
+      writeGeminiConfig();
+      const gargs = ['-o', 'stream-json', '--skip-trust', '--approval-mode', GEM_MODES[settings.permissionMode] || 'default'];
+      if (settings.geminiModel) gargs.push('-m', settings.geminiModel);
+      if (chat.geminiSessionId) gargs.push('--resume', chat.geminiSessionId);
+      const bin = geminiBin();
+      if (bin.endsWith('.js')) proc = spawn(process.execPath, [bin, ...gargs], { cwd, env: geminiEnv(), windowsHide: true });
+      else proc = spawn(bin, gargs, { cwd, env: geminiEnv(), windowsHide: true, shell: process.platform === 'win32' && /\.cmd$/i.test(bin) });
+    } else if (mode === 'proot') {
       const cwdB64 = Buffer.from(enginePath(cwd)).toString('base64');
       proc = spawn('bash', [path.join(__dirname, 'run-claude.sh'), settings.distro, cwdB64, ...args], { cwd: HOME, env: cleanEnv() });
     } else {
@@ -276,7 +451,7 @@ function startRun(chat, text, files = []) {
   if (files.length) userMsg.files = files.map((f) => ({ name: f.name, path: f.path, size: f.size, image: f.image }));
   chat.messages.push(userMsg);
   if (chat.title === 'Новый чат' && !text.startsWith('/')) chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Новый чат';
-  const turn = { role: 'assistant', blocks: [], ts: Date.now() };
+  const turn = { role: 'assistant', blocks: [], ts: Date.now(), provider: prov };
   chat.messages.push(turn);
   saveChat(chat);
   emit('chat', { chat: summary(chat), messages: chat.messages });
@@ -299,7 +474,7 @@ function startRun(chat, text, files = []) {
       if (!line) continue;
       let ev;
       try { ev = JSON.parse(line); } catch { stderr += line + '\n'; continue; }
-      handle(ev);
+      if (prov === 'gemini') handleGemini(ev); else handle(ev);
     }
   });
   proc.stderr.setEncoding('utf8');
@@ -364,6 +539,9 @@ function startRun(chat, text, files = []) {
         sync();
         break;
       }
+      case 'rate_limit_event':
+        updateUsage(ev.rate_limit_info);
+        break;
       case 'result':
         gotResult = true;
         if (ev.session_id) chat.sessionId = ev.session_id;
@@ -384,6 +562,53 @@ function startRun(chat, text, files = []) {
         else if (!turn.blocks.some((b) => b.type === 'text') && ev.result) turn.blocks.push({ type: 'text', text: ev.result });
         sync();
         break;
+    }
+  }
+  function flushLive() {
+    if (live.trim()) turn.blocks.push({ type: 'text', text: live });
+    live = '';
+  }
+  function handleGemini(ev) {
+    switch (ev.type) {
+      case 'init':
+        if (ev.session_id) chat.geminiSessionId = ev.session_id;
+        turn.model = ev.model;
+        emit('status', { chatId: chat.id, text: ev.model ? `Gemini ${ev.model}` : 'Gemini запущен' });
+        break;
+      case 'message':
+        if (ev.role === 'assistant' && ev.content) {
+          live += ev.content;
+          emit('delta', { chatId: chat.id, text: ev.content });
+        }
+        break;
+      case 'tool_use':
+        flushLive();
+        turn.blocks.push({ type: 'tool', id: ev.tool_id, name: ev.tool_name || 'tool', input: ev.parameters || {}, result: null, isError: false });
+        emit('status', { chatId: chat.id, text: `инструмент ${ev.tool_name}…` });
+        sync();
+        break;
+      case 'tool_result': {
+        const t = findTool(turn.blocks, ev.tool_id);
+        if (t) {
+          t.result = String(ev.output != null ? ev.output : (ev.error && ev.error.message) || '').slice(0, 20000);
+          t.isError = ev.status === 'error';
+        }
+        sync();
+        break;
+      }
+      case 'error':
+        if (ev.severity === 'error') { flushLive(); turn.blocks.push({ type: 'error', text: geminiHint(ev.message) }); sync(); }
+        else emit('status', { chatId: chat.id, text: String(ev.message || '').slice(0, 140) });
+        break;
+      case 'result': {
+        gotResult = true;
+        flushLive();
+        const st = ev.stats || {};
+        turn.done = { ok: ev.status !== 'error', ms: st.duration_ms, turns: st.tool_calls };
+        if (ev.status === 'error') turn.blocks.push({ type: 'error', text: geminiHint((ev.error && ev.error.message) || 'ошибка Gemini') });
+        sync();
+        break;
+      }
     }
   }
   function sync() {
@@ -437,9 +662,10 @@ function startRun(chat, text, files = []) {
     runs.delete(chat.id);
     for (const [id, p] of pendingPerms) if (p.chatId === chat.id) { clearTimeout(p.timer); p.resolve({ behavior: 'deny', message: 'Запуск остановлен' }); pendingPerms.delete(id); }
     try { fs.unlinkSync(mcpFile); } catch {}
-    if (live && !turn.blocks.some((b) => b.type === 'text')) turn.blocks.push({ type: 'text', text: live });
+    if (prov === 'gemini') flushLive();
+    else if (live && !turn.blocks.some((b) => b.type === 'text')) turn.blocks.push({ type: 'text', text: live });
     if (run.stopped) turn.blocks.push({ type: 'error', text: 'Остановлено' });
-    else if (!gotResult) turn.blocks.push({ type: 'error', text: explainFailure(code, stderr) });
+    else if (!gotResult) turn.blocks.push({ type: 'error', text: prov === 'gemini' ? geminiHint(`Gemini CLI завершился с кодом ${code}.\n${stderr.trim().split('\n').slice(-10).join('\n')}`) : explainFailure(code, stderr) });
     sync();
     emit('run', { chatId: chat.id, running: false });
     emit('chats', listChats());
@@ -585,11 +811,11 @@ async function mcpCall(rpc, runId) {
     case 'ping':
       return ok({});
     case 'tools/list':
-      return ok({ tools: MCP_TOOLS });
+      return ok({ tools: runId === 'gemini' ? MCP_TOOLS.filter((t) => t.name !== 'approve') : MCP_TOOLS });
     case 'tools/call': {
       const name = params.name;
       const a = params.arguments || {};
-      if (name === 'approve') {
+      if (name === 'approve' && runId !== 'gemini') {
         const decision = await askPermission(runId, a);
         return ok({ content: [{ type: 'text', text: JSON.stringify(decision) }] });
       }
@@ -714,6 +940,8 @@ function state() {
     token: { kind: tokenKind(t), masked: maskToken(t) },
     engine: engineStatus(),
     pending: [...pendingPerms.values()].map((p) => p.info),
+    gemini: geminiPublic(),
+    usage,
   };
 }
 
@@ -779,6 +1007,8 @@ const server = http.createServer(async (req, res) => {
       if (b.model !== undefined && /^[a-zA-Z0-9._\-\[\]]{0,80}$/.test(b.model)) settings.model = b.model;
       if (b.effort !== undefined && (b.effort === '' || EFFORTS.includes(b.effort))) settings.effort = b.effort;
       if (typeof b.autoCompact === 'boolean') settings.autoCompact = b.autoCompact;
+      if (b.provider === 'claude' || b.provider === 'gemini') settings.provider = b.provider;
+      if (b.geminiModel !== undefined && /^[a-zA-Z0-9._\-]{0,80}$/.test(b.geminiModel)) settings.geminiModel = b.geminiModel;
       if (!EMBEDDED) {
         if (b.engine !== undefined && ['auto', 'proot', 'native'].includes(b.engine)) settings.engine = b.engine;
         if (b.claudePath !== undefined && typeof b.claudePath === 'string' && b.claudePath.length < 300) settings.claudePath = b.claudePath.trim() || 'claude';
@@ -794,6 +1024,41 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, s);
     }
 
+    if (p === '/api/gemini' && req.method === 'GET') return send(res, 200, geminiPublic());
+    if (p === '/api/gemini/install' && req.method === 'POST') {
+      try { startGeminiInstall(); } catch (e) { return send(res, 400, { error: e.message }); }
+      return send(res, 200, geminiPublic());
+    }
+    if (p === '/api/gemini/login' && req.method === 'POST') {
+      try { startGeminiLogin(); } catch (e) { return send(res, 400, { error: e.message }); }
+      return send(res, 200, geminiPublic());
+    }
+    if (p === '/api/gemini/code' && req.method === 'POST') {
+      const { code } = await readBody(req);
+      const c = String(code || '').trim();
+      if (!gLogin || gLogin.done) return send(res, 400, { error: 'вход не начат — нажми «Войти через Google»' });
+      if (!c || c.length > 2000 || /[\r\n]/.test(c)) return send(res, 400, { error: 'вставь код целиком, одной строкой' });
+      try { gLogin.proc.stdin.write(c + '\r'); } catch (e) { return send(res, 500, { error: e.message }); }
+      gLogin.state = 'checking';
+      emit('gemini-login', loginPublic(gLogin));
+      return send(res, 200, geminiPublic());
+    }
+    if (p === '/api/gemini/cancel' && req.method === 'POST') {
+      if (gLogin && !gLogin.done) { try { gLogin.proc.kill('SIGKILL'); } catch {} }
+      return send(res, 200, geminiPublic());
+    }
+    if (p === '/api/gemini/key' && req.method === 'POST') {
+      const { key } = await readBody(req);
+      const k = String(key || '').trim();
+      if (!/^[A-Za-z0-9_\-]{20,200}$/.test(k)) return send(res, 400, { error: 'ключ не похож на ключ Gemini API (AIza…)' });
+      fs.writeFileSync(secretFile('gemini-key'), k, { mode: 0o600 });
+      return send(res, 200, geminiPublic());
+    }
+    if (p === '/api/gemini/key' && req.method === 'DELETE') { try { fs.unlinkSync(secretFile('gemini-key')); } catch {} return send(res, 200, geminiPublic()); }
+    if (p === '/api/gemini/logout' && req.method === 'POST') {
+      try { for (const f of fs.readdirSync(GEM_DIR)) if (/oauth_creds|credential|keychain|google_accounts/i.test(f)) fs.rmSync(path.join(GEM_DIR, f), { force: true, recursive: true }); } catch {}
+      return send(res, 200, geminiPublic());
+    }
     if (p === '/api/upload' && req.method === 'POST') return receiveUpload(req, res, url.searchParams.get('name'));
     if (p === '/api/file' && req.method === 'GET') {
       const f = uploadInfo(url.searchParams.get('path'));
@@ -868,8 +1133,9 @@ const server = http.createServer(async (req, res) => {
         if (!t) return send(res, 400, { error: 'пустое сообщение' });
         if (runs.has(c.id)) return send(res, 409, { error: 'Claude ещё отвечает в этом чате' });
         if (/^\/compact\b/.test(t) && !c.sessionId) return send(res, 400, { error: 'Сжимать нечего — в чате ещё нет разговора' });
-        const eng = engineStatus();
-        if (!eng.ok) return send(res, 400, { error: 'Движок не готов: ' + eng.detail });
+        const eng = settings.provider === 'gemini' ? geminiStatus() : engineStatus();
+        if (!eng.ok) return send(res, 400, { error: (settings.provider === 'gemini' ? 'Gemini не готов: ' : 'Движок не готов: ') + eng.detail });
+        if (settings.provider === 'gemini' && /^\/compact\b/.test(t)) return send(res, 400, { error: '/compact — команда Claude Code, у Gemini её нет' });
         const e = startRun(c, t, fl);
         if (e) return send(res, 500, { error: e });
         return send(res, 202, { ok: true });
