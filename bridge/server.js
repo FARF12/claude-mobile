@@ -123,7 +123,7 @@ function listChats() {
   for (const f of fs.readdirSync(CHATS)) {
     if (!f.endsWith('.json')) continue;
     const c = getChat(f.slice(0, -5));
-    if (c) out.push({ id: c.id, title: c.title, updated: c.updated, running: runs.has(c.id) });
+    if (c) out.push(summary(c));
   }
   return out.sort((a, b) => b.updated - a.updated);
 }
@@ -131,6 +131,38 @@ function newChat(title) {
   const c = { id: crypto.randomUUID(), title: title || 'Новый чат', created: Date.now(), updated: Date.now(), sessionId: null, messages: [] };
   saveChat(c);
   return c;
+}
+
+// папки (как проекты в Claude Desktop): группа чатов со своей рабочей папкой
+const FOLDERS_FILE = path.join(DATA, 'folders.json');
+let folders = (readJson(FOLDERS_FILE, []) || []).filter((f) => f && f.id && f.name);
+function saveFolders() { writeJson(FOLDERS_FILE, folders); emit('folders', folders); }
+function findFolder(id) { return id ? folders.find((f) => f.id === id) || null : null; }
+// рабочая папка чата: своя у папки, иначе общая из настроек, иначе домашняя
+function chatCwd(chat) {
+  const f = findFolder(chat && chat.folderId);
+  if (f && f.cwd && fs.existsSync(f.cwd)) return f.cwd;
+  return settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
+}
+function cleanFolderInput(b, cur) {
+  const out = {};
+  if (b.name !== undefined) {
+    const n = String(b.name || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!n) throw new Error('у папки должно быть название');
+    out.name = n;
+  }
+  if (b.cwd !== undefined) {
+    const raw = String(b.cwd || '').trim();
+    if (!raw) out.cwd = '';
+    else {
+      const p = path.resolve(raw.replace(/^~(?=$|\/)/, HOME));
+      if (!path.isAbsolute(raw.replace(/^~(?=$|\/)/, HOME))) throw new Error('рабочая папка — полный путь, например /sdcard/Projects/app');
+      try { fs.mkdirSync(p, { recursive: true }); } catch (e) { throw new Error('не удалось открыть или создать ' + p + ': ' + e.message); }
+      if (!fs.statSync(p).isDirectory()) throw new Error(p + ' — это файл, а не папка');
+      out.cwd = p;
+    }
+  }
+  return { ...(cur || {}), ...out };
 }
 
 // ---------- SSE ----------
@@ -422,8 +454,12 @@ function promptWithFiles(text, files) {
   return `${text}\n\nПользователь прикрепил файлы — они уже лежат на телефоне, открой их инструментом Read (картинки он тоже показывает):\n${list}`;
 }
 
-function startRun(chat, text, files = []) {
+// opts.prompt — что уходит движку, если отличается от показанного в чате (автосжатие Antigravity)
+function startRun(chat, text, files = [], opts = {}) {
   const prov = settings.provider === 'gemini' ? 'gemini' : settings.provider === 'agy' ? 'agy' : 'claude';
+  const prompt = opts.prompt || text;
+  // /compact у Antigravity — обычный запрос в той же беседе (agy -p "/compact …" --conversation id)
+  const agyCompact = prov === 'agy' && /^\/compact\b/.test(prompt);
   const runId = crypto.randomBytes(8).toString('hex');
   const mcpFile = path.join(RUNS, runId + '.mcp.json');
   writeJson(mcpFile, {
@@ -446,13 +482,13 @@ function startRun(chat, text, files = []) {
   if (chat.agent && validAgentName(chat.agent)) args.push('--agent', chat.agent);
   if (chat.sessionId) args.push('--resume', chat.sessionId);
 
-  const cwd = settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
+  const cwd = chatCwd(chat);
   let proc;
   const mode = engineMode();
   try {
     if (prov === 'agy') {
       agy.writeConfig();
-      proc = agy.spawnAgy(agy.runArgs(chat, promptWithFiles(text, files)), { cwd, env: agy.env() });
+      proc = agy.spawnAgy(agy.runArgs(chat, promptWithFiles(prompt, files)), { cwd, env: agy.env() });
     } else if (prov === 'gemini') {
       writeGeminiConfig();
       const gargs = ['-o', 'stream-json', '--skip-trust', '--approval-mode', GEM_MODES[settings.permissionMode] || 'default'];
@@ -481,13 +517,15 @@ function startRun(chat, text, files = []) {
   chat.messages.push(userMsg);
   if (chat.title === 'Новый чат' && !text.startsWith('/')) chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Новый чат';
   const turn = { role: 'assistant', blocks: [], ts: Date.now(), provider: prov };
+  if (opts.autoCompact) turn.blocks.push({ type: 'note', text: `Контекст почти заполнен (${fmtTokens(opts.autoCompact.used)} из ${fmtTokens(opts.autoCompact.window)}) — сначала сжимаю его` });
   chat.messages.push(turn);
   saveChat(chat);
   emit('chat', { chat: summary(chat), messages: chat.messages });
   emit('run', { chatId: chat.id, running: true });
 
   proc.stdin.on('error', () => {});
-  proc.stdin.end(prov === 'agy' ? '' : promptWithFiles(text, files));
+  proc.stdin.end(prov === 'agy' ? '' : promptWithFiles(prompt, files));
+  if (agyCompact) emit('status', { chatId: chat.id, text: 'сжимаю контекст…' });
 
   let buf = '';
   let stderr = '';
@@ -642,19 +680,29 @@ function startRun(chat, text, files = []) {
   }
   // stream-json Antigravity: {"event":"init"|"step_update"|"result", "<event>": {...}}
   const agyAcc = new Map();
+  // размер контекста: самый большой вход модели за этот ответ (usage у шагов). Шаги checkpoint — служебные
+  // короткие вызовы, их не считаем. Итог result.usage суммируется по всем вызовам, он — только запасной вариант
+  let agyCtx = 0;
+  const agyTok = (u) => (u && typeof u === 'object' ? (+u.input_tokens || 0) + (+u.output_tokens || 0) : 0);
   function handleAgy(ev) {
     const kind = ev.event || ev.type || '';
     const p = ev[kind] && typeof ev[kind] === 'object' ? ev[kind] : ev.data && typeof ev.data === 'object' ? ev.data : ev;
     if (p.conversation_id) chat.agySessionId = p.conversation_id;
+    if (!p.conversation_id && ev.conversation_id) chat.agySessionId = ev.conversation_id;
     switch (kind) {
       case 'init':
         turn.model = p.model || settings.agyModel || 'Antigravity';
-        emit('status', { chatId: chat.id, text: 'Antigravity · ' + turn.model });
+        emit('status', { chatId: chat.id, text: agyCompact ? 'сжимаю контекст…' : 'Antigravity · ' + turn.model });
         break;
       case 'step_update': {
         const key = 'agy-' + (p.step_index != null ? p.step_index : agyAcc.size);
         const ti = p.tool_info || null;
         const type = String(p.step_type || '');
+        if (p.usage && type !== 'checkpoint' && !agyCompact) {
+          const n = agyTok(p.usage);
+          if (n > agyCtx) { agyCtx = n; setContext({ used: n, compacted: false, model: settings.agyModel || '', window: agy.contextWindow(settings.agyModel) }); }
+        }
+        if (type === 'checkpoint' && agyCompact) emit('status', { chatId: chat.id, text: 'сжимаю контекст…' });
         if (type === 'tool' || ti) {
           let t = findTool(turn.blocks, key);
           if (!t) {
@@ -688,7 +736,16 @@ function startRun(chat, text, files = []) {
         const st = String(p.status || '').toUpperCase();
         turn.done = { ok: st === 'SUCCESS', ms: p.duration_seconds != null ? Math.round(p.duration_seconds * 1000) : undefined, turns: p.num_turns };
         if (st !== 'SUCCESS') turn.blocks.push({ type: 'error', text: agy.hint(p.error || ('Antigravity: ' + (st || 'ошибка'))) });
-        else if (!turn.blocks.some((b) => b.type === 'text') && p.response) turn.blocks.push({ type: 'text', text: p.response });
+        else if (agyCompact) {
+          const before = chat.context && chat.context.prov === 'agy' && chat.context.used;
+          turn.blocks.push({ type: 'note', text: 'Контекст сжат' + (opts.autoCompact ? ' автоматически' : '') + (before ? ` (было ${fmtTokens(before)})` : '') });
+          // после сжатия размер неизвестен до следующего ответа; если agy после сводки ещё и ответил — оставляем его текст
+          setContext({ used: null, compacted: true });
+          if (!turn.blocks.some((b) => b.type === 'text') && p.response) turn.blocks.push({ type: 'text', text: p.response });
+        } else {
+          if (!turn.blocks.some((b) => b.type === 'text') && p.response) turn.blocks.push({ type: 'text', text: p.response });
+          if (!agyCtx && agyTok(p.usage) && !(p.num_turns > 1)) setContext({ used: agyTok(p.usage), compacted: false, model: settings.agyModel || '', window: agy.contextWindow(settings.agyModel) });
+        }
         sync();
         break;
       }
@@ -704,9 +761,10 @@ function startRun(chat, text, files = []) {
     emit('turn', { chatId: chat.id, index: chat.messages.length - 1, turn });
   }
   function setContext(patch) {
-    const c = chat.context || {};
+    // контекст у каждого движка свой: сменили движок — начинаем счёт заново
+    const c = chat.context && (chat.context.prov || 'claude') === prov ? chat.context : { prov };
     Object.assign(c, patch);
-    if (!c.window) c.window = /\[1m\]/i.test(c.model || settings.model || '') ? 1000000 : 200000;
+    if (!c.window) c.window = prov === 'agy' ? agy.contextWindow(c.model) : /\[1m\]/i.test(c.model || settings.model || '') ? 1000000 : 200000;
     chat.context = c;
     emit('context', { chatId: chat.id, context: c });
   }
@@ -758,6 +816,7 @@ function startRun(chat, text, files = []) {
     sync();
     emit('run', { chatId: chat.id, running: false });
     emit('chats', listChats());
+    if (prov === 'agy' && gotResult) agy.refreshUsage(false); // лимиты подписки Google — после ответа, не чаще раза в минуту
   }
   return null;
 
@@ -775,6 +834,7 @@ function explainFailure(code, stderr) {
   return `Claude Code завершился с кодом ${code}. ${hint}\n${tail}`.trim();
 }
 
+const AGY_AUTOCOMPACT = 0.8; // доля окна, после которой Antigravity-чат сжимается перед следующим сообщением
 function fmtTokens(n) { return n >= 1000 ? Math.round(n / 1000) + 'k' : String(n); }
 
 // ---------- агенты (~/.claude/agents/*.md и .claude/agents в рабочей папке) ----------
@@ -782,7 +842,7 @@ function validAgentName(n) { return typeof n === 'string' && /^[a-zA-Z0-9][a-zA-
 function agentDirs() {
   const user = path.join(HOME, '.claude', 'agents');
   const cwd = settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
-  const proj = path.join(cwd, '.claude', 'agents');
+  const proj = path.join(cwd, '.claude', 'agents'); // агенты проекта — из общей рабочей папки
   return proj === user ? [['user', user]] : [['user', user], ['project', proj]];
 }
 function parseAgent(file) {
@@ -824,7 +884,7 @@ function resultText(c) {
   return c == null ? '' : JSON.stringify(c);
 }
 
-function summary(c) { return { id: c.id, title: c.title, updated: c.updated, running: runs.has(c.id) }; }
+function summary(c) { return { id: c.id, title: c.title, updated: c.updated, running: runs.has(c.id), folderId: c.folderId || '' }; }
 
 function stopRun(chatId) {
   const r = runs.get(chatId);
@@ -1036,6 +1096,7 @@ function state() {
     embedded: EMBEDDED,
     storage: EMBEDDED ? process.env.CM_STORAGE === '1' : null,
     chats: listChats(),
+    folders,
     settings,
     token: { kind: tokenKind(t), masked: maskToken(t) },
     engine: engineStatus(),
@@ -1218,9 +1279,46 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/chats' && req.method === 'POST') {
       const b = await readBody(req).catch(() => ({}));
       const c = newChat();
-      if (b && b.agent && validAgentName(b.agent)) { c.agent = b.agent; saveChat(c); }
+      if (b && b.agent && validAgentName(b.agent)) c.agent = b.agent;
+      if (b && findFolder(b.folderId)) c.folderId = b.folderId;
+      saveChat(c);
       emit('chats', listChats());
       return send(res, 200, c);
+    }
+
+    if (p === '/api/folders' && req.method === 'GET') return send(res, 200, folders);
+    if (p === '/api/folders' && req.method === 'POST') {
+      const b = await readBody(req).catch(() => ({}));
+      let f;
+      try { f = cleanFolderInput({ name: b.name, cwd: b.cwd || '' }, { id: crypto.randomBytes(6).toString('hex'), created: Date.now() }); } catch (e) { return send(res, 400, { error: e.message }); }
+      folders.push(f);
+      saveFolders();
+      return send(res, 200, f);
+    }
+    let fm;
+    if ((fm = p.match(/^\/api\/folders\/([a-f0-9]{12})$/))) {
+      const i = folders.findIndex((f) => f.id === fm[1]);
+      if (i < 0) return send(res, 404, { error: 'папка не найдена' });
+      if (req.method === 'PATCH') {
+        const b = await readBody(req).catch(() => ({}));
+        try { folders[i] = cleanFolderInput({ name: b.name, cwd: b.cwd }, folders[i]); } catch (e) { return send(res, 400, { error: e.message }); }
+        saveFolders();
+        return send(res, 200, folders[i]);
+      }
+      if (req.method === 'DELETE') {
+        // withChats=1 — удалить и чаты папки, иначе они просто переезжают в общий список
+        const withChats = url.searchParams.get('withChats') === '1';
+        for (const s of listChats()) {
+          if (s.folderId !== fm[1]) continue;
+          const c = getChat(s.id);
+          if (withChats) { stopRun(c.id); chatCache.delete(c.id); try { fs.unlinkSync(chatFile(c.id)); } catch {} }
+          else { delete c.folderId; chatCache.set(c.id, c); writeJson(chatFile(c.id), c); }
+        }
+        folders.splice(i, 1);
+        saveFolders();
+        emit('chats', listChats());
+        return send(res, 200, { ok: true });
+      }
     }
 
     let m;
@@ -1230,8 +1328,15 @@ const server = http.createServer(async (req, res) => {
       const action = m[2] || '';
       if (!action && req.method === 'GET') return send(res, 200, { ...c, running: runs.has(c.id) });
       if (!action && req.method === 'PATCH') {
-        const { title, agent } = await readBody(req);
+        const { title, agent, folderId } = await readBody(req);
         if (typeof title === 'string' && title.trim()) { c.title = title.trim().slice(0, 80); saveChat(c); emit('chats', listChats()); }
+        if (folderId !== undefined) {
+          if (folderId && !findFolder(folderId)) return send(res, 400, { error: 'папка не найдена' });
+          if (folderId) c.folderId = folderId; else delete c.folderId;
+          // перенос не должен поднимать чат наверх списка — время изменения не трогаем
+          chatCache.set(c.id, c); writeJson(chatFile(c.id), c);
+          emit('chats', listChats());
+        }
         if (agent !== undefined) {
           if (runs.has(c.id)) return send(res, 409, { error: 'дождись конца ответа' });
           if (agent !== '' && !validAgentName(agent)) return send(res, 400, { error: 'неверное имя агента' });
@@ -1252,11 +1357,28 @@ const server = http.createServer(async (req, res) => {
         const t = String(text || '').trim() || (fl.length ? 'Посмотри прикреплённые файлы.' : '');
         if (!t) return send(res, 400, { error: 'пустое сообщение' });
         if (runs.has(c.id)) return send(res, 409, { error: 'Claude ещё отвечает в этом чате' });
-        if (/^\/compact\b/.test(t) && !c.sessionId) return send(res, 400, { error: 'Сжимать нечего — в чате ещё нет разговора' });
-        const eng = settings.provider === 'gemini' ? geminiStatus() : settings.provider === 'agy' ? agy.status() : engineStatus();
-        if (!eng.ok) return send(res, 400, { error: (settings.provider === 'gemini' ? 'Gemini не готов: ' : settings.provider === 'agy' ? 'Antigravity не готов: ' : 'Движок не готов: ') + eng.detail });
-        if (settings.provider !== 'claude' && /^\/compact\b/.test(t)) return send(res, 400, { error: '/compact — команда Claude Code, здесь её нет' });
-        const e = startRun(c, t, fl);
+        const isAgy = settings.provider === 'agy';
+        // /autocompact [on|off] — переключатель автосжатия, движку не уходит
+        const ac = t.match(/^\/autocompact\b\s*(\S*)/i);
+        if (ac) {
+          const a = ac[1].toLowerCase();
+          settings.autoCompact = /^(on|вкл|1|да|true)/.test(a) ? true : /^(off|выкл|0|нет|false)/.test(a) ? false : settings.autoCompact === false;
+          saveSettings();
+          emit('settings', { settings, engine: engineStatus() });
+          return send(res, 200, { ok: true, autoCompact: settings.autoCompact });
+        }
+        if (/^\/compact\b/.test(t) && !(isAgy ? c.agySessionId : c.sessionId)) return send(res, 400, { error: 'Сжимать нечего — в чате ещё нет разговора' + (isAgy && c.sessionId ? ' с Antigravity (разговор с Claude у него свой)' : '') });
+        const eng = settings.provider === 'gemini' ? geminiStatus() : isAgy ? agy.status() : engineStatus();
+        if (!eng.ok) return send(res, 400, { error: (settings.provider === 'gemini' ? 'Gemini не готов: ' : isAgy ? 'Antigravity не готов: ' : 'Движок не готов: ') + eng.detail });
+        if (settings.provider === 'gemini' && /^\/compact\b/.test(t)) return send(res, 400, { error: '/compact у Gemini CLI по ключу нет — он есть у Claude и у Antigravity' });
+        // автосжатие Antigravity: свой agy сжимает только у самого предела, мы — заранее, на 80 %
+        const opts = {};
+        const cx = c.context;
+        if (isAgy && settings.autoCompact !== false && !t.startsWith('/') && c.agySessionId && cx && cx.prov === 'agy' && cx.used && cx.window && cx.used / cx.window >= AGY_AUTOCOMPACT) {
+          opts.prompt = '/compact ' + t;
+          opts.autoCompact = { used: cx.used, window: cx.window };
+        }
+        const e = startRun(c, t, fl, opts);
         if (e) return send(res, 500, { error: e });
         return send(res, 202, { ok: true });
       }

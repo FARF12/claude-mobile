@@ -24,6 +24,14 @@ if (argv[0] === 'models') {
 }
 if (argv[0] === 'usage') {
   if (!signed()) { console.log('Error: Please sign in to view account usage.'); process.exit(0); }
+  if (argv.includes('--json')) {
+    const h = (n) => new Date(Date.now() + n * 36e5).toISOString();
+    out({ groups: [
+      { name: 'Gemini 4 Neon', limits: [{ window: '5 часов', remainingFraction: 0.77, resetTime: h(3.2) }, { window: 'Неделя', remainingFraction: 0.91, resetTime: h(98) }] },
+      { name: 'Claude (Antigravity)', limits: [{ window: '5 часов', remainingFraction: 0.4, resetTime: h(1.5) }] },
+    ] });
+    process.exit(0);
+  }
   console.log('Plan: Google AI Pro\nGemini 4 Neon: 23% of 5-hour limit used, resets in 3h 12m\nWeekly: 9% used');
   process.exit(0);
 }
@@ -68,15 +76,34 @@ async function headless(prompt) {
     process.exit(1);
   }
   const model = arg('--model') || 'gemini-4-hydrogen-medium';
+  const convFile = path.join(HOME, '.gemini', 'mock-conv-' + conv.replace(/[^a-z0-9-]/gi, '') + '.json');
+  let ctxTok = 0; try { ctxTok = JSON.parse(fs.readFileSync(convFile, 'utf8')).tok; } catch {}
+  const saveCtx = (n) => { fs.mkdirSync(path.dirname(convFile), { recursive: true }); fs.writeFileSync(convFile, JSON.stringify({ tok: n })); };
+  const usage = () => ({ input_tokens: ctxTok, output_tokens: 120, thinking_tokens: 40, cache_read_tokens: Math.round(ctxTok * 0.8), total_tokens: ctxTok + 120 });
+  const say = async (idx, text) => {
+    for (const piece of text.match(/.{1,7}/gs)) { out({ event: 'step_update', step_update: { conversation_id: conv, step_index: idx, state: 'ACTIVE', step_type: 'agent_response', text_delta: piece } }); await sleep(20); }
+    out({ event: 'step_update', step_update: { conversation_id: conv, step_index: idx, state: 'DONE', step_type: 'agent_response', usage: usage() } });
+  };
+  if (/^\/compact\b/.test(prompt)) {
+    out({ event: 'init', conversation_id: conv, init: { cwd: process.cwd(), tools: [], permission_mode: 'request-review', model } });
+    await sleep(400);
+    const before = ctxTok;
+    out({ event: 'step_update', step_update: { conversation_id: conv, step_index: 0, state: 'DONE', step_type: 'checkpoint', duration_seconds: 0.4, usage: { input_tokens: before, output_tokens: 900, total_tokens: before + 900 } } });
+    ctxTok = 6000;
+    saveCtx(ctxTok);
+    const rest = prompt.replace(/^\/compact\s*/, '');
+    if (rest) await say(1, `После сжатия отвечаю: «${rest.slice(0, 60)}».`);
+    out({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: rest ? 'ok' : 'Conversation compacted', duration_seconds: 0.5, num_turns: 1, usage: { input_tokens: before, output_tokens: 900, total_tokens: before + 900 } } });
+    return;
+  }
+  // каждый ответ имитатора добавляет к беседе CM_MOCK_GROW токенов (по умолчанию 40k)
+  ctxTok += +(process.env.CM_MOCK_GROW || 40000);
+  saveCtx(ctxTok);
   const skip = argv.includes('--dangerously-skip-permissions');
   const settings = arg('--settings') ? JSON.parse(arg('--settings')) : {};
   const mcpAllowed = skip || ((settings.permissions || {}).allow || []).some((r) => /^mcp\(android\//.test(r));
   out({ event: 'init', init: { cwd: process.cwd(), tools: ['run_command', 'write_file', 'mcp(android/android_shell)'], permission_mode: skip ? 'always-proceed' : 'request-review', model } });
   out({ event: 'step_update', step_update: { conversation_id: conv, step_index: 0, state: 'DONE', step_type: 'user_input' } });
-  const say = async (idx, text) => {
-    for (const piece of text.match(/.{1,7}/gs)) { out({ event: 'step_update', step_update: { conversation_id: conv, step_index: idx, state: 'ACTIVE', step_type: 'agent_response', text_delta: piece } }); await sleep(20); }
-    out({ event: 'step_update', step_update: { conversation_id: conv, step_index: idx, state: 'DONE', step_type: 'agent_response' } });
-  };
   await say(1, `Это Antigravity-имитатор (${model}, режим ${arg('--mode') || (skip ? 'skip' : 'default')}). Получил: «${prompt.slice(0, 60)}». `);
   const params = { command: 'getprop ro.product.model' };
   out({ event: 'step_update', step_update: { conversation_id: conv, step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'mcp(android/android_shell)', tool_info: { name: 'android_shell', parameters: params } } });

@@ -113,9 +113,134 @@ module.exports = function createAgy(ctx) {
     if (refresh || !auth.models || Date.now() - auth.checkedAt > 10 * 60 * 1000) await checkAuth();
     return { signedIn: auth.signedIn, live: !!auth.models, models: auth.models || FALLBACK_MODELS };
   }
+  // окно контекста. agy его не сообщает, поэтому оценка: Claude через Antigravity — 200k, модели Gemini — 1M
+  function contextWindow(model) {
+    return /claude/i.test(String(model || '')) ? 200000 : 1048576;
+  }
+
+  // ---------- лимиты подписки: `agy usage --json` (формат не описан — разбираем терпимо), запасной путь — текст ----------
+  const quota = { rows: [], text: '', at: 0, ok: null, busy: false };
+  const norm = (k) => String(k).toLowerCase().replace(/[^a-z]/g, '');
+  function toTime(v) {
+    if (v == null || v === '') return 0;
+    if (typeof v === 'number') return v < 1e11 ? v * 1000 : v; // секунды или миллисекунды от эпохи
+    if (typeof v === 'object') {
+      if (v.seconds != null) return (+v.seconds) * 1000;
+      return 0;
+    }
+    const s = String(v).trim();
+    if (/^\d{4}-\d\d-\d\d/.test(s)) { const t = Date.parse(s); return isNaN(t) ? 0 : t; }
+    if (/^\d+$/.test(s)) return toTime(+s);
+    const d = durationMs(s);
+    return d ? Date.now() + d : 0;
+  }
+  function durationMs(s) {
+    let ms = 0, hit = false;
+    const re = /(\d+(?:\.\d+)?)\s*(d|дн|h|ч|m(?!s)|мин|s|с)\w*/gi;
+    let m;
+    while ((m = re.exec(s))) {
+      hit = true;
+      const n = parseFloat(m[1]), u = m[2].toLowerCase();
+      ms += n * (u === 'd' || u === 'дн' ? 864e5 : u === 'h' || u === 'ч' ? 36e5 : u === 's' || u === 'с' ? 1e3 : 6e4);
+    }
+    return hit ? ms : 0;
+  }
+  const pctOf = (v) => { const n = typeof v === 'string' ? parseFloat(v) : v; return typeof n === 'number' && isFinite(n) ? (n <= 1 && !/%/.test(String(v)) ? n * 100 : n) : null; };
+  // строка лимита: объект, где есть доля (оставшаяся или израсходованная) или пара «осталось / всего»
+  function rowFrom(o, parentKey) {
+    let used = null, reset = 0, resetText = '';
+    const labels = [];
+    let remainingCount = null, limitCount = null, usedCount = null;
+    for (const [k, v] of Object.entries(o)) {
+      const n = norm(k);
+      if (v == null) continue;
+      if (typeof v === 'object' && !/reset/.test(n)) continue;
+      if (/reset/.test(n)) {
+        if (/in|after|seconds|duration/.test(n) && typeof v === 'number') reset = Date.now() + v * (/ms|millis/.test(n) ? 1 : 1000);
+        else { reset = toTime(v); if (!reset && typeof v === 'string') resetText = v; }
+      } else if (/(remaining|left|available)(fraction|percent|pct|ratio)|(fraction|percent|pct)(remaining|left|available)/.test(n)) {
+        const p = pctOf(v); if (p != null) used = 100 - p;
+      } else if (/utilization|(used|consumed|usage)(fraction|percent|pct|ratio)$|^(fraction|percent|pct)(used|consumed)$/.test(n)) {
+        const p = pctOf(v); if (p != null) used = p;
+      } else if (/^(used|consumed|usage|usedcount)$/.test(n) && typeof v === 'number') {
+        usedCount = v;
+      } else if (/^(remaining|left|available|remainingcount|remainingrequests|remainingamount)$/.test(n)) {
+        if (typeof v === 'string' && /%/.test(v)) used = 100 - parseFloat(v); else remainingCount = +v;
+      } else if (/^(limit|max|total|quota|cap|maxcount|limitcount)$/.test(n) && typeof v === 'number') {
+        limitCount = v;
+      } else if (/^(percent|percentage|fraction)$/.test(n)) {
+        const p = pctOf(v); if (p != null) used = 100 - p; // голый процент в выводе agy — «сколько осталось»
+      } else if (typeof v === 'string' && /(name|label|title|group|model|bucket|window|period|tier|type|limit|display)/.test(n) && v.length < 80) {
+        if (!labels.includes(v)) labels.push(v);
+      }
+    }
+    if (used == null && remainingCount != null && limitCount) used = 100 - (remainingCount / limitCount) * 100;
+    if (used == null && usedCount != null && limitCount) used = (usedCount / limitCount) * 100;
+    if (used == null && usedCount != null && usedCount <= 100 && !limitCount) used = usedCount;
+    if (used == null) return null;
+    if (!labels.length && parentKey && !/^\d+$/.test(parentKey)) labels.push(parentKey);
+    return { label: labels.slice(0, 2).join(' · ') || 'Лимит', used: Math.max(0, Math.min(100, Math.round(used))), reset, resetText };
+  }
+  // ctx — название ближайшей группы выше (например, группа моделей), чтобы строка была «Neon · 5h», а не просто «5h»
+  function walkJson(o, key, out, depth, ctx) {
+    if (!o || typeof o !== 'object' || depth > 8 || out.length > 40) return;
+    if (Array.isArray(o)) { o.forEach((x, i) => walkJson(x, String(i), out, depth + 1, ctx)); return; }
+    const r = rowFrom(o, key);
+    if (r) {
+      if (ctx && !r.label.includes(ctx)) r.label = ctx + ' · ' + r.label;
+      out.push(r);
+    }
+    const own = (Object.entries(o).find(([k, v]) => typeof v === 'string' && /^(name|displayname|group|modelgroup|groupname|title|label)$/.test(norm(k))) || [])[1];
+    for (const [k, v] of Object.entries(o)) if (v && typeof v === 'object') walkJson(v, k, out, depth + 1, r ? ctx : own || ctx);
+  }
+  function parseJsonOut(out) {
+    const s = String(out).trim();
+    const tries = [s, s.slice(s.search(/[[{]/))];
+    for (const line of s.split('\n').reverse()) if (/^\s*[[{]/.test(line)) tries.push(line);
+    for (const t of tries) { try { return JSON.parse(t); } catch {} }
+    return null;
+  }
+  function parseUsageText(out) {
+    const rows = [];
+    for (const raw of String(out).split('\n')) {
+      const line = raw.replace(/[│┃|]+/g, ' ').replace(/\s+/g, ' ').trim();
+      const m = line.match(/(\d+(?:\.\d+)?)\s*%/);
+      if (!m) continue;
+      const pct = parseFloat(m[1]);
+      const isUsed = /used|consumed|израсход|использ/i.test(line);
+      const label = line.slice(0, m.index).replace(/[:\-–—·,]+\s*$/, '').replace(/\b(used|left|remaining)\b/gi, '').trim();
+      const rm = line.match(/reset[s]?\s*(?:in|at|on)?\s*:?\s*(.+)$/i) || line.match(/сброс\w*\s*(?:через)?\s*:?\s*(.+)$/i);
+      let reset = 0, resetText = '';
+      if (rm) { reset = toTime(/^\d{4}-/.test(rm[1]) ? rm[1] : (/\d\s*(d|h|m|s|ч|мин|дн)/i.test(rm[1]) ? rm[1] : '')); if (!reset) resetText = rm[1].trim(); }
+      rows.push({ label: label || 'Лимит', used: Math.round(isUsed ? pct : 100 - pct), reset, resetText });
+    }
+    return rows;
+  }
+  function parseUsage(out) {
+    const j = parseJsonOut(out);
+    if (j) { const rows = []; walkJson(j, '', rows, 0); if (rows.length) return rows; }
+    return parseUsageText(out);
+  }
+  async function refreshUsage(force) {
+    if (quota.busy || !bin() || auth.signedIn === false) return quota;
+    if (!force && Date.now() - quota.at < 60000) return quota;
+    quota.busy = true;
+    try {
+      let r = await runOnce(['usage', '--json'], 40000);
+      let rows = /sign in/i.test(r.out) ? [] : parseUsage(r.out);
+      if (!rows.length && !/sign in/i.test(r.out)) { const t = await runOnce(['usage'], 40000); if (parseUsageText(t.out).length) { r = t; rows = parseUsageText(t.out); } }
+      quota.rows = rows.slice(0, 12);
+      quota.text = r.out.trim().slice(0, 4000);
+      quota.ok = r.code === 0 && !/sign in/i.test(r.out);
+      quota.at = Date.now();
+    } finally { quota.busy = false; }
+    emit('agy-usage', quotaPublic());
+    return quota;
+  }
+  function quotaPublic() { return { rows: quota.rows, text: quota.text, at: quota.at, ok: quota.ok }; }
   async function usage() {
-    const r = await runOnce(['usage'], 40000);
-    return { ok: r.code === 0 && !/sign in/i.test(r.out), text: r.out.trim().slice(0, 4000) };
+    await refreshUsage(true);
+    return quotaPublic();
   }
 
   // вход через Google: интерактивный agy в псевдотерминале. Переменные SSH включают режим «ссылка + код»
@@ -199,6 +324,7 @@ module.exports = function createAgy(ctx) {
         me.state = 'ok';
         clearInterval(me.poll);
         pub();
+        refreshUsage(true).catch(() => {});
         setTimeout(() => { try { me.proc.kill('SIGTERM'); } catch {} setTimeout(() => { try { me.proc.kill('SIGKILL'); } catch {} }, 3000); }, 1000);
       } else if (me.state === 'checking' && Date.now() - me.sentAt > 25000) {
         me.state = 'stuck'; // что-то пошло не так или agy ждёт ещё шаг — показываем экран и даём кнопки
@@ -230,7 +356,9 @@ module.exports = function createAgy(ctx) {
     cancelLogin();
     const files = [...walk(CFG, 4, []), ...walk(path.join(AGY_HOME, '.config'), 3, []).filter((f) => /antigravity|agy/i.test(f))];
     for (const f of files) { try { fs.rmSync(f, { force: true }); } catch {} }
+    Object.assign(quota, { rows: [], text: '', at: 0, ok: null });
     await checkAuth();
+    emit('agy-usage', quotaPublic());
     return { removed: files.length, signedIn: auth.signedIn };
   }
 
@@ -295,9 +423,9 @@ module.exports = function createAgy(ctx) {
     return { ok: true, detail: bin() };
   }
   function publicState() {
-    return { installed: !!bin(), installing: !!inst, signedIn: auth.signedIn, login: loginPublic(), models: auth.models || FALLBACK_MODELS, modelsLive: !!auth.models };
+    return { installed: !!bin(), installing: !!inst, signedIn: auth.signedIn, login: loginPublic(), models: auth.models || FALLBACK_MODELS, modelsLive: !!auth.models, quota: quotaPublic() };
   }
 
-  if (bin()) setTimeout(() => { writeConfig(); checkAuth().catch(() => {}); }, 1500);
-  return { bin, env, spawnAgy, writeConfig, runArgs, mcpPolicy, hint, status, publicState, models, usage, install, startLogin, sendCode, sendKey, cancelLogin, logout, checkAuth };
+  if (bin()) setTimeout(() => { writeConfig(); checkAuth().then(() => auth.signedIn && refreshUsage(true)).catch(() => {}); }, 1500);
+  return { bin, env, spawnAgy, writeConfig, runArgs, mcpPolicy, hint, status, publicState, models, usage, refreshUsage, parseUsage, contextWindow, install, startLogin, sendCode, sendKey, cancelLogin, logout, checkAuth };
 };

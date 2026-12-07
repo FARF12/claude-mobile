@@ -339,3 +339,27 @@ code { font-family: var(--mono); font-size: .88em; background: var(--surface); p
 .keys .btn { min-width: 44px; }
 .menu .info pre { margin: 6px 0 2px; white-space: pre-wrap; font: 12px/1.45 var(--mono); color: var(--text); }
 .err-line { color: var(--err); flex-basis: 100%; font-size: 13.5px; }
+
+/* папки и действия в списке чатов */
+.side-label.row { display: flex; align-items: center; justify-content: space-between; padding-right: 4px; }
+#chatList .more { flex: none; width: 26px; height: 24px; border-radius: 7px; color: var(--muted); font-size: 16px; line-height: 1; opacity: 0; }
+#chatList .more.on, #chatList a:hover .more, #chatList .fhead:hover .more, #chatList a.active .more { opacity: 1; }
+#chatList .more:hover { background: #3a3936; color: var(--text); }
+@media (hover: none) { #chatList .more { opacity: .7; } }
+#chatList .folder { display: flex; flex-direction: column; }
+#chatList .fhead { display: flex; align-items: center; gap: 6px; padding: 7px 6px 7px 4px; border-radius: 9px; color: #dcd9d1; font-size: 14.5px; cursor: pointer; user-select: none; }
+#chatList .fhead:hover { background: #2b2a28; }
+#chatList .fhead .t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#chatList .fhead svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#chatList .fhead .chev { width: 13px; height: 13px; color: var(--faint); transition: transform .15s; }
+#chatList .folder.open .chev { transform: rotate(90deg); }
+#chatList .fhead .fic { color: var(--accent); }
+#chatList .fcount { color: var(--faint); font-size: 12px; min-width: 14px; text-align: right; }
+#chatList .fhead .spin { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s infinite; flex: none; }
+#chatList .fchats { display: flex; flex-direction: column; gap: 1px; padding-left: 18px; }
+#chatList .empty.small { font-size: 12.5px; padding: 4px 10px 8px; }
+/* подсказки команд по «/» */
+.slash-pop { margin: 0 auto 6px; max-width: var(--col, 760px); background: var(--surface); border: 1px solid #3a3936; border-radius: 12px; padding: 4px; display: flex; flex-direction: column; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+.slash-pop button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border-radius: 8px; text-align: left; }
+.slash-pop button:hover { background: var(--surface-2); }
+.slash-pop small { color: var(--muted); font-size: 12.5px; }
