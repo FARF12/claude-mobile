@@ -26,6 +26,7 @@ process.env.CM_EMBEDDED = '1';
 process.env.CM_KEY = 'ab'.repeat(24);
 process.env.CM_PORT = '8799';
 process.env.CM_HOME = process.argv[2] || path.join(require('os').tmpdir(), 'cm-embedded');
+process.env.CM_UPLOADS = path.join(process.env.CM_HOME, 'uploads'); // на ПК не мусорим в ~/uploads
 process.env.CM_ANDROID_API = 'http://127.0.0.1:' + API_PORT;
 process.env.CM_ANDROID_TOKEN = TOKEN;
 process.env.CM_STORAGE = '1';

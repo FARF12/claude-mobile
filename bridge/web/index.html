@@ -76,9 +76,14 @@
     <footer id="composerWrap">
       <div id="statusLine"></div>
       <div id="composer">
+        <div id="attachTray" hidden></div>
         <textarea id="input" rows="1" placeholder="Напиши Claude…" enterkeyhint="send"></textarea>
         <div class="agent-bar" id="agentBar" hidden><span>Агент <b id="agentBarName"></b></span><button id="agentBarOff" aria-label="Без агента">×</button></div>
         <div class="comp-row">
+          <button class="clip" id="attachBtn" aria-label="Прикрепить файл" title="Прикрепить файл">
+            <svg viewBox="0 0 24 24"><path d="M21 11.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"/></svg>
+          </button>
+          <input type="file" id="fileInput" multiple hidden>
           <button class="chip" id="modeChip" title="Режим разрешений"></button>
           <button class="chip" id="modelChip" title="Модель"></button>
           <button class="chip" id="effortChip" title="Эффорт — сколько Claude думает"></button>

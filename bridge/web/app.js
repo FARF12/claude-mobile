@@ -5,12 +5,12 @@
   const { render, esc } = window.md;
 
   const MODES = [
-    { id: 'manual', label: 'Спрашивать', hint: 'Каждое действие — с подтверждением' },
-    { id: 'acceptEdits', label: 'Правки без вопросов', hint: 'Файлы правит сам, команды спрашивает' },
+    { id: 'manual', label: 'Спрашивать', short: 'Спраш.', hint: 'Каждое действие — с подтверждением' },
+    { id: 'acceptEdits', label: 'Правки без вопросов', short: 'Правки', hint: 'Файлы правит сам, команды спрашивает' },
     { id: 'auto', label: 'Авто', hint: 'Сам решает, что безопасно' },
     { id: 'plan', label: 'План', hint: 'Только читает и предлагает план' },
-    { id: 'bypassPermissions', label: 'Без вопросов', hint: 'Делает всё сам — осторожно' },
-    { id: 'dontAsk', label: 'Не спрашивать', hint: 'Всё, что требует разрешения, запрещено' },
+    { id: 'bypassPermissions', label: 'Без вопросов', short: 'Без вопр.', hint: 'Делает всё сам — осторожно' },
+    { id: 'dontAsk', label: 'Не спрашивать', short: 'Запрет', hint: 'Всё, что требует разрешения, запрещено' },
   ];
   const MODELS = [
     { id: '', label: 'По умолчанию', hint: 'Как настроено в Claude Code' },
@@ -36,7 +36,7 @@
   const S = {
     chats: [], currentId: null, chat: null, running: new Set(), pending: new Map(),
     settings: {}, token: { kind: 'none' }, engine: { ok: false }, live: '', status: '', connected: false, android: false,
-    agents: [], draftAgent: '',
+    agents: [], draftAgent: '', attach: [],
   };
   const isTouch = matchMedia('(pointer: coarse)').matches;
 
@@ -152,7 +152,9 @@
   async function send(raw) {
     const input = $('#input');
     const text = raw || input.value.trim();
-    if (!text) return;
+    const files = raw ? [] : S.attach.filter((a) => a.path);
+    if (!raw && S.attach.some((a) => !a.path && !a.error)) return toast('Дождись, пока файлы загрузятся');
+    if (!text && !files.length) return;
     if (S.currentId && S.running.has(S.currentId)) return;
     try {
       if (!S.currentId) {
@@ -163,7 +165,8 @@
       if (!raw) { input.value = ''; autosize(); }
       S.running.add(S.currentId); renderSend();
       setStatus('запускаю Claude Code…');
-      await api('POST', `/api/chats/${S.currentId}/send`, { text });
+      await api('POST', `/api/chats/${S.currentId}/send`, { text, files: files.map((f) => ({ path: f.path })) });
+      if (!raw) { S.attach = []; renderAttach(); }
     } catch (e) {
       S.running.delete(S.currentId); renderSend(); setStatus('');
       if (!raw) { input.value = text; autosize(); }
@@ -185,7 +188,7 @@
   function renderChips() {
     const m = MODES.find((x) => x.id === S.settings.permissionMode) || MODES[0];
     const chip = $('#modeChip');
-    chip.textContent = m.label;
+    chip.textContent = m.short || m.label;
     chip.classList.toggle('hot', m.id === 'bypassPermissions');
     const md = MODELS.find((x) => x.id === (S.settings.model || '')) || { label: S.settings.model };
     $('#modelChip').textContent = md.id === '' ? 'Модель' : md.label;
@@ -289,7 +292,7 @@
     const openTools = new Set([...box.querySelectorAll('details[open][data-tool]')].map((d) => d.dataset.tool));
     let h = '';
     msgs.forEach((m, i) => {
-      if (m.role === 'user') h += `<div class="msg user"><div class="bubble">${esc(m.text)}</div></div>`;
+      if (m.role === 'user') h += `<div class="msg user">${renderUserFiles(m.files)}<div class="bubble">${esc(m.text)}</div></div>`;
       else h += `<div class="msg assistant" data-i="${i}">${renderAssistant(m, i === msgs.length - 1, running)}</div>`;
     });
     const perms = [...S.pending.values()].filter((p) => p.chatId === S.currentId);
@@ -322,6 +325,61 @@
     const h = new Date().getHours();
     return h < 5 ? 'Доброй ночи' : h < 12 ? 'Доброе утро' : h < 18 ? 'Добрый день' : 'Добрый вечер';
   }
+
+  // ---------- вложения ----------
+  const fmtSize = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' МБ' : Math.max(1, Math.round(b / 1024)) + ' КБ');
+  const fileUrl = (p) => '/api/file?path=' + encodeURIComponent(p);
+  const extOf = (n) => ((n.match(/\.([a-z0-9]{1,5})$/i) || [])[1] || 'файл');
+  function renderUserFiles(files) {
+    if (!files || !files.length) return '';
+    return '<div class="ufiles">' + files.map((f) => f.image
+      ? `<a href="${fileUrl(f.path)}" target="_blank"><img src="${fileUrl(f.path)}" alt="${esc(f.name)}" loading="lazy"></a>`
+      : `<div class="ufile"><span>${esc(f.name)}</span><small>${fmtSize(f.size)}</small></div>`).join('') + '</div>';
+  }
+  function renderAttach() {
+    const tray = $('#attachTray');
+    tray.hidden = !S.attach.length;
+    tray.innerHTML = S.attach.map((a, i) => `<div class="att ${a.error ? 'err' : ''}">` +
+      (a.preview ? `<img src="${a.preview}" alt="">` : `<div class="ficon">${esc(extOf(a.name))}</div>`) +
+      `<div class="an"><div>${esc(a.name)}</div><small>${a.error ? esc(a.error) : a.path ? fmtSize(a.size) : Math.round(a.progress * 100) + '%'}</small></div>` +
+      `<button class="x" data-unattach="${i}" aria-label="Убрать">×</button>` +
+      (!a.path && !a.error ? `<div class="prog" style="width:${Math.round(a.progress * 100)}%"></div>` : '') + '</div>').join('');
+  }
+  function upload(file) {
+    const a = { name: file.name, size: file.size, progress: 0, preview: /^image\//.test(file.type) ? URL.createObjectURL(file) : '' };
+    S.attach.push(a); renderAttach();
+    const xhr = new XMLHttpRequest();
+    a.xhr = xhr;
+    xhr.open('POST', '/api/upload?name=' + encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) { a.progress = e.loaded / e.total; renderAttach(); } };
+    xhr.onload = () => {
+      let d = null; try { d = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status === 200 && d && d.path) Object.assign(a, { path: d.path, size: d.size, image: d.image });
+      else a.error = (d && d.error) || 'ошибка ' + xhr.status;
+      renderAttach();
+    };
+    xhr.onerror = () => { a.error = 'нет связи'; renderAttach(); };
+    xhr.send(file);
+  }
+  $('#attachBtn').onclick = () => $('#fileInput').click();
+  $('#fileInput').onchange = (e) => {
+    const list = [...e.target.files];
+    if (S.attach.length + list.length > 20) toast('Не больше 20 файлов за раз');
+    list.slice(0, Math.max(0, 20 - S.attach.length)).forEach(upload);
+    e.target.value = '';
+  };
+  $('#attachTray').onclick = (e) => {
+    const b = e.target.closest('[data-unattach]');
+    if (!b) return;
+    const a = S.attach.splice(+b.dataset.unattach, 1)[0];
+    if (a) { if (a.xhr && !a.path) a.xhr.abort(); if (a.preview) URL.revokeObjectURL(a.preview); }
+    renderAttach();
+  };
+  // вставка картинки из буфера (ПК, клавиатуры с буфером картинок)
+  $('#input').addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData && e.clipboardData.files || [])];
+    if (files.length) { e.preventDefault(); files.forEach(upload); }
+  });
 
   // ---------- контекст ----------
   const fmtK = (n) => (n >= 1000 ? Math.round(n / 1000) + 'k' : String(n || 0));

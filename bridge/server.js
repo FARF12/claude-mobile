@@ -20,6 +20,9 @@ const DATA = process.env.CM_HOME || argValue('--data') || path.join(HOME, '.clau
 const CHATS = path.join(DATA, 'chats');
 const RUNS = path.join(DATA, 'run');
 const WEB = path.join(__dirname, 'web');
+// вложения из чата: лежат там, где их видит Claude Code (в Ubuntu приложения это /root/uploads)
+const UPLOADS = process.env.CM_UPLOADS || path.join(HOME, 'uploads');
+const UPLOAD_LIMIT = 300 * 1024 * 1024;
 // встроенный режим: мост внутри Ubuntu (proot) в самом приложении, Android — через Java API
 const EMBEDDED = process.env.CM_EMBEDDED === '1';
 const ANDROID_API = process.env.CM_ANDROID_API || '';
@@ -194,7 +197,40 @@ function cleanEnv() {
   return env;
 }
 
-function startRun(chat, text) {
+// ---------- вложения ----------
+function safeFileName(n) {
+  const base = String(n || 'file').split(/[\\/]/).pop().replace(/[\x00-\x1f<>:"|?*]/g, '_').replace(/^\.+/, '').trim();
+  return (base || 'file').slice(-120);
+}
+function uploadInfo(p) {
+  const full = path.resolve(String(p || ''));
+  if (!full.startsWith(path.resolve(UPLOADS) + path.sep)) return null;
+  let st; try { st = fs.statSync(full); } catch { return null; }
+  if (!st.isFile()) return null;
+  return { name: path.basename(full).replace(/^[0-9a-f]{6}-/, ''), path: full, size: st.size, image: /\.(png|jpe?g|gif|webp|bmp)$/i.test(full) };
+}
+function receiveUpload(req, res, name) {
+  const day = new Date().toISOString().slice(0, 10);
+  const dir = path.join(UPLOADS, day);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, crypto.randomBytes(3).toString('hex') + '-' + safeFileName(name));
+  const out = fs.createWriteStream(file, { mode: 0o600 });
+  let size = 0, failed = false;
+  const fail = (code, msg) => { if (failed) return; failed = true; out.destroy(); fs.rm(file, { force: true }, () => {}); send(res, code, { error: msg }); };
+  req.on('data', (c) => { size += c.length; if (size > UPLOAD_LIMIT) { fail(413, 'файл больше 300 МБ'); req.destroy(); } });
+  req.on('error', () => fail(400, 'загрузка оборвалась'));
+  out.on('error', (e) => fail(500, 'не удалось сохранить: ' + e.message));
+  out.on('finish', () => { if (!failed) send(res, 200, uploadInfo(file)); });
+  req.pipe(out);
+}
+function promptWithFiles(text, files) {
+  if (!files.length) return text;
+  const size = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' МБ' : Math.max(1, Math.round(b / 1024)) + ' КБ');
+  const list = files.map((f) => `- ${enginePath(f.path)} (${f.name}, ${size(f.size)})`).join('\n');
+  return `${text}\n\nПользователь прикрепил файлы — они уже лежат на телефоне, открой их инструментом Read (картинки он тоже показывает):\n${list}`;
+}
+
+function startRun(chat, text, files = []) {
   const runId = crypto.randomBytes(8).toString('hex');
   const mcpFile = path.join(RUNS, runId + '.mcp.json');
   writeJson(mcpFile, {
@@ -236,7 +272,9 @@ function startRun(chat, text) {
   const run = { proc, runId, autoAllow: false, chatId: chat.id };
   runs.set(chat.id, run);
 
-  chat.messages.push({ role: 'user', text, ts: Date.now() });
+  const userMsg = { role: 'user', text, ts: Date.now() };
+  if (files.length) userMsg.files = files.map((f) => ({ name: f.name, path: f.path, size: f.size, image: f.image }));
+  chat.messages.push(userMsg);
   if (chat.title === 'Новый чат' && !text.startsWith('/')) chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Новый чат';
   const turn = { role: 'assistant', blocks: [], ts: Date.now() };
   chat.messages.push(turn);
@@ -245,7 +283,7 @@ function startRun(chat, text) {
   emit('run', { chatId: chat.id, running: true });
 
   proc.stdin.on('error', () => {});
-  proc.stdin.end(text);
+  proc.stdin.end(promptWithFiles(text, files));
 
   let buf = '';
   let stderr = '';
@@ -618,7 +656,7 @@ function androidShell(command, timeoutSec) {
 }
 
 // ---------- HTTP ----------
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.ico': 'image/x-icon' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.ico': 'image/x-icon', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.txt': 'text/plain; charset=utf-8', '.pdf': 'application/pdf' };
 
 function parseCookies(h) {
   const out = {};
@@ -756,6 +794,13 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, s);
     }
 
+    if (p === '/api/upload' && req.method === 'POST') return receiveUpload(req, res, url.searchParams.get('name'));
+    if (p === '/api/file' && req.method === 'GET') {
+      const f = uploadInfo(url.searchParams.get('path'));
+      if (!f) return send(res, 404, { error: 'файл не найден' });
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(f.path).toLowerCase()] || 'application/octet-stream', 'Content-Length': f.size, 'Cache-Control': 'private, max-age=86400' });
+      return fs.createReadStream(f.path).pipe(res);
+    }
     if (p === '/api/agents' && req.method === 'GET') return send(res, 200, listAgents());
     if (p === '/api/agents' && req.method === 'POST') {
       const b = await readBody(req);
@@ -817,14 +862,15 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true });
       }
       if (action === '/send' && req.method === 'POST') {
-        const { text } = await readBody(req);
-        const t = String(text || '').trim();
+        const { text, files } = await readBody(req);
+        const fl = (Array.isArray(files) ? files : []).slice(0, 20).map((f) => uploadInfo(f && f.path)).filter(Boolean);
+        const t = String(text || '').trim() || (fl.length ? 'Посмотри прикреплённые файлы.' : '');
         if (!t) return send(res, 400, { error: 'пустое сообщение' });
         if (runs.has(c.id)) return send(res, 409, { error: 'Claude ещё отвечает в этом чате' });
         if (/^\/compact\b/.test(t) && !c.sessionId) return send(res, 400, { error: 'Сжимать нечего — в чате ещё нет разговора' });
         const eng = engineStatus();
         if (!eng.ok) return send(res, 400, { error: 'Движок не готов: ' + eng.detail });
-        const e = startRun(c, t);
+        const e = startRun(c, t, fl);
         if (e) return send(res, 500, { error: e });
         return send(res, 202, { ok: true });
       }

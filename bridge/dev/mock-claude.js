@@ -69,6 +69,8 @@ async function main() {
   await mcp(cfg, 'notifications/initialized', {});
   const list = await mcp(cfg, 'tools/list', {}, 2);
 
+  const att = (prompt.match(/^- .*\(.*\)$/gm) || []);
+  if (att.length) await streamText('Вижу вложения: ' + att.length + '\n\n' + att.join('\n'));
   await streamText(`Получил: «${prompt.trim().slice(0, 80)}». Инструментов у моста: **${list.result.tools.length}**. Сейчас выполню команду.`);
 
   const toolId = 'toolu_' + crypto.randomBytes(6).toString('hex');

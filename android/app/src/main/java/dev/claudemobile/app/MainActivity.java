@@ -34,6 +34,8 @@ import java.nio.charset.StandardCharsets;
  */
 public class MainActivity extends Activity {
     static final int REQ_STORAGE = 7;
+    static final int REQ_FILES = 8;
+    private android.webkit.ValueCallback<Uri[]> fileCallback;
     private WebView web;
     private boolean onSetupPage;
 
@@ -51,12 +53,30 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(false);
-        s.setAllowContentAccess(false);
+        // content:// нужен для загрузки выбранных файлов в <input type=file>; чужие сайты в WebView не открываются
+        s.setAllowContentAccess(true);
         s.setTextZoom(100);
         CookieManager.getInstance().setAcceptCookie(true);
 
         web.addJavascriptInterface(new Js(), "CMAndroid");
-        web.setWebChromeClient(new WebChromeClient());
+        web.setWebChromeClient(new WebChromeClient() {
+            // <input type=file> в интерфейсе — системный выбор файлов (можно несколько)
+            @Override
+            public boolean onShowFileChooser(WebView view, android.webkit.ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = cb;
+                Intent i = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                try {
+                    startActivityForResult(Intent.createChooser(i, "Прикрепить файл"), REQ_FILES);
+                } catch (Exception e) {
+                    fileCallback = null;
+                    toast("Нечем выбрать файл");
+                    return false;
+                }
+                return true;
+            }
+        });
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
@@ -150,6 +170,23 @@ public class MainActivity extends Activity {
         } else {
             requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
         }
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != REQ_FILES || fileCallback == null) return;
+        Uri[] uris = null;
+        if (result == RESULT_OK && data != null) {
+            if (data.getClipData() != null) {
+                uris = new Uri[data.getClipData().getItemCount()];
+                for (int k = 0; k < uris.length; k++) uris[k] = data.getClipData().getItemAt(k).getUri();
+            } else if (data.getData() != null) {
+                uris = new Uri[]{data.getData()};
+            }
+        }
+        fileCallback.onReceiveValue(uris);
+        fileCallback = null;
     }
 
     @Override
