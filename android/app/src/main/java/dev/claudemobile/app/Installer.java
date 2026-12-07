@@ -26,7 +26,7 @@ import java.util.regex.Pattern;
  */
 public final class Installer {
     static final String UBUNTU = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/";
-    static final String PACKAGES = "ca-certificates curl nodejs git ripgrep python3 procps less nano unzip xz-utils";
+    static final String PACKAGES = "ca-certificates curl nodejs git ripgrep python3 procps less nano unzip xz-utils openssh-client";
     static final int LAYOUT_VERSION = 1;
 
     final Context ctx;

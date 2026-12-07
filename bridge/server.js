@@ -63,8 +63,10 @@ const KEY = loadKey();
 // отдельный токен для MCP: он лежит в конфиге, который видит агент, и даёт доступ только к /mcp
 const MCP_TOKEN = crypto.randomBytes(24).toString('hex');
 
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const DEFAULT_SETTINGS = {
   model: '',              // '' = модель по умолчанию у Claude Code
+  effort: '',             // '' = как настроено в Claude Code; иначе low | medium | high | xhigh | max
   permissionMode: 'manual',
   cwd: HOME,
   engine: 'auto',         // auto | proot | native
@@ -209,6 +211,7 @@ function startRun(chat, text) {
     '--permission-prompt-tool', 'mcp__android__approve',
     '--append-system-prompt-file', enginePath(path.join(DATA, 'system-append.md'))];
   if (settings.model) args.push('--model', settings.model);
+  if (EFFORTS.includes(settings.effort)) args.push('--effort', settings.effort);
   if (chat.sessionId) args.push('--resume', chat.sessionId);
 
   const cwd = settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
@@ -637,6 +640,7 @@ const server = http.createServer(async (req, res) => {
       const modes = ['manual', 'acceptEdits', 'auto', 'plan', 'bypassPermissions', 'dontAsk'];
       if (b.permissionMode !== undefined && modes.includes(b.permissionMode)) settings.permissionMode = b.permissionMode;
       if (b.model !== undefined && /^[a-zA-Z0-9._\-\[\]]{0,80}$/.test(b.model)) settings.model = b.model;
+      if (b.effort !== undefined && (b.effort === '' || EFFORTS.includes(b.effort))) settings.effort = b.effort;
       if (!EMBEDDED) {
         if (b.engine !== undefined && ['auto', 'proot', 'native'].includes(b.engine)) settings.engine = b.engine;
         if (b.claudePath !== undefined && typeof b.claudePath === 'string' && b.claudePath.length < 300) settings.claudePath = b.claudePath.trim() || 'claude';

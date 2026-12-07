@@ -32,7 +32,7 @@ async function streamText(text) {
 async function main() {
   const t0 = Date.now();
   const cfg = JSON.parse(fs.readFileSync(arg('--mcp-config'), 'utf8')).mcpServers.android;
-  out({ type: 'system', subtype: 'init', session_id: session, model: arg('--model') || 'mock-model', tools: ['Bash', 'mcp__android__android_shell'] });
+  out({ type: 'system', subtype: 'init', session_id: session, model: (arg('--model') || 'mock-model') + (arg('--effort') ? ' · effort ' + arg('--effort') : ''), tools: ['Bash', 'mcp__android__android_shell'] });
   await mcp(cfg, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'mock', version: '0' } }, 1);
   await mcp(cfg, 'notifications/initialized', {});
   const list = await mcp(cfg, 'tools/list', {}, 2);

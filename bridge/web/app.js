@@ -18,6 +18,14 @@
     { id: 'sonnet', label: 'Sonnet', hint: 'Быстрее и экономнее' },
     { id: 'haiku', label: 'Haiku', hint: 'Самая быстрая' },
   ];
+  const EFFORTS = [
+    { id: '', label: 'Эффорт: обычный', hint: 'Как настроено в Claude Code' },
+    { id: 'low', label: 'Эффорт: низкий', hint: 'Быстро и дёшево, мало раздумий' },
+    { id: 'medium', label: 'Эффорт: средний', hint: '' },
+    { id: 'high', label: 'Эффорт: высокий', hint: 'Думает тщательнее' },
+    { id: 'xhigh', label: 'Эффорт: очень высокий', hint: 'Для сложных задач' },
+    { id: 'max', label: 'Эффорт: максимум', hint: 'Долго и дорого по лимитам' },
+  ];
   const SUGGEST = [
     'Сколько свободного места на телефоне и что занимает больше всего?',
     'Покажи последние 10 фото в DCIM с размерами',
@@ -174,7 +182,10 @@
     chip.textContent = m.label;
     chip.classList.toggle('hot', m.id === 'bypassPermissions');
     const md = MODELS.find((x) => x.id === (S.settings.model || '')) || { label: S.settings.model };
-    $('#modelChip').textContent = md.label;
+    $('#modelChip').textContent = md.id === '' ? 'Модель' : md.label;
+    const ef = EFFORTS.find((x) => x.id === (S.settings.effort || '')) || EFFORTS[0];
+    $('#effortChip').textContent = ef.id ? '⚡ ' + ef.id : '⚡ эффорт';
+    $('#effortChip').classList.toggle('hot', ef.id === 'max');
   }
   function renderSideStatus() {
     const pill = $('#tokenPill');
@@ -423,6 +434,9 @@
 
   $('#modeChip').onclick = () => openMenu($('#modeChip'), MODES.map((m) => ({ ...m, sel: m.id === S.settings.permissionMode })), async (it) => {
     try { const st = await api('POST', '/api/settings', { permissionMode: it.id }); S.settings = st.settings; renderChips(); } catch (e) { toast(e.message); }
+  });
+  $('#effortChip').onclick = () => openMenu($('#effortChip'), EFFORTS.map((m) => ({ ...m, sel: m.id === (S.settings.effort || '') })), async (it) => {
+    try { const st = await api('POST', '/api/settings', { effort: it.id }); S.settings = st.settings; renderChips(); } catch (e) { toast(e.message); }
   });
   $('#modelChip').onclick = () => openMenu($('#modelChip'), [...MODELS.map((m) => ({ ...m, sel: m.id === (S.settings.model || '') })), '-', { id: '__custom', label: 'Другая…', hint: 'Полное имя модели' }], async (it) => {
     let model = it.id;
