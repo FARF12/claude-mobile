@@ -67,6 +67,7 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const DEFAULT_SETTINGS = {
   model: '',              // '' = модель по умолчанию у Claude Code
   effort: '',             // '' = как настроено в Claude Code; иначе low | medium | high | xhigh | max
+  autoCompact: true,      // false = DISABLE_AUTO_COMPACT=1
   permissionMode: 'manual',
   cwd: HOME,
   engine: 'auto',         // auto | proot | native
@@ -189,6 +190,7 @@ function cleanEnv() {
   else if (t) env.CLAUDE_CODE_OAUTH_TOKEN = t;
   env.MCP_TOOL_TIMEOUT = '900000';
   env.CLAUDE_MOBILE = '1';
+  if (settings.autoCompact === false) env.DISABLE_AUTO_COMPACT = '1';
   return env;
 }
 
@@ -212,6 +214,7 @@ function startRun(chat, text) {
     '--append-system-prompt-file', enginePath(path.join(DATA, 'system-append.md'))];
   if (settings.model) args.push('--model', settings.model);
   if (EFFORTS.includes(settings.effort)) args.push('--effort', settings.effort);
+  if (chat.agent && validAgentName(chat.agent)) args.push('--agent', chat.agent);
   if (chat.sessionId) args.push('--resume', chat.sessionId);
 
   const cwd = settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
@@ -234,7 +237,7 @@ function startRun(chat, text) {
   runs.set(chat.id, run);
 
   chat.messages.push({ role: 'user', text, ts: Date.now() });
-  if (chat.title === 'Новый чат') chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Новый чат';
+  if (chat.title === 'Новый чат' && !text.startsWith('/')) chat.title = text.replace(/\s+/g, ' ').trim().slice(0, 48) || 'Новый чат';
   const turn = { role: 'assistant', blocks: [], ts: Date.now() };
   chat.messages.push(turn);
   saveChat(chat);
@@ -271,6 +274,13 @@ function startRun(chat, text) {
           chat.sessionId = ev.session_id;
           turn.model = ev.model;
           emit('status', { chatId: chat.id, text: ev.model ? `модель ${ev.model}` : 'запущен' });
+        } else if (ev.subtype === 'compact_boundary') {
+          const md = ev.compact_metadata || {};
+          turn.blocks.push({ type: 'note', text: `Контекст сжат${md.trigger === 'auto' ? ' автоматически' : ''}${md.pre_tokens ? ` (было ${fmtTokens(md.pre_tokens)})` : ''}` });
+          setContext({ used: null, compacted: true });
+          sync();
+        } else if (ev.subtype === 'status' && ev.status === 'compacting') {
+          emit('status', { chatId: chat.id, text: 'сжимаю контекст…' });
         }
         break;
       case 'stream_event': {
@@ -287,6 +297,12 @@ function startRun(chat, text) {
       }
       case 'assistant': {
         const content = (ev.message && ev.message.content) || [];
+        if (ev.parent_tool_use_id) { subEvent(ev.parent_tool_use_id, content, 'assistant'); break; }
+        const u = ev.message && ev.message.usage;
+        if (u) {
+          const used = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
+          if (used) setContext({ used, compacted: false, model: ev.message.model || (chat.context && chat.context.model) });
+        }
         for (const b of content) {
           if (b.type === 'text' && b.text) turn.blocks.push({ type: 'text', text: b.text });
           else if (b.type === 'thinking' && b.thinking) turn.blocks.push({ type: 'thinking', text: b.thinking });
@@ -299,6 +315,7 @@ function startRun(chat, text) {
       case 'user': {
         const content = (ev.message && ev.message.content) || [];
         if (!Array.isArray(content)) break;
+        if (ev.parent_tool_use_id) { subEvent(ev.parent_tool_use_id, content, 'user'); break; }
         for (const b of content) {
           if (b.type !== 'tool_result') continue;
           const tool = turn.blocks.find((x) => x.type === 'tool' && x.id === b.tool_use_id);
@@ -312,6 +329,12 @@ function startRun(chat, text) {
       case 'result':
         gotResult = true;
         if (ev.session_id) chat.sessionId = ev.session_id;
+        if (ev.modelUsage && typeof ev.modelUsage === 'object') {
+          const mu = Object.entries(ev.modelUsage);
+          const cur = chat.context && chat.context.model;
+          const main = mu.find(([k]) => cur && (k === cur || cur.startsWith(k) || k.startsWith(cur))) || mu.sort((a, b) => ((b[1].outputTokens || 0) - (a[1].outputTokens || 0)))[0];
+          if (main && main[1].contextWindow) setContext({ window: main[1].contextWindow });
+        }
         turn.done = { ok: !ev.is_error, cost: ev.total_cost_usd, ms: ev.duration_ms, turns: ev.num_turns };
         if (ev.is_error) {
           const et = ev.result || (ev.errors || []).join('\n') || ev.subtype || 'ошибка';
@@ -328,6 +351,39 @@ function startRun(chat, text) {
   function sync() {
     saveChat(chat);
     emit('turn', { chatId: chat.id, index: chat.messages.length - 1, turn });
+  }
+  function setContext(patch) {
+    const c = chat.context || {};
+    Object.assign(c, patch);
+    if (!c.window) c.window = /\[1m\]/i.test(c.model || settings.model || '') ? 1000000 : 200000;
+    chat.context = c;
+    emit('context', { chatId: chat.id, context: c });
+  }
+  // действия субагента (инструмент Task/Agent) — внутрь его карточки, а не в общую ленту
+  function findTool(blocks, id) {
+    for (const b of blocks) {
+      if (b.type !== 'tool') continue;
+      if (b.id === id) return b;
+      if (b.sub) { const f = findTool(b.sub, id); if (f) return f; }
+    }
+    return null;
+  }
+  function subEvent(parentId, content, role) {
+    const parent = findTool(turn.blocks, parentId);
+    if (!parent || !Array.isArray(content)) return;
+    parent.sub = parent.sub || [];
+    for (const b of content) {
+      if (role === 'assistant' && b.type === 'tool_use' && parent.sub.length < 300) {
+        parent.sub.push({ type: 'tool', id: b.id, name: b.name, input: b.input, result: null, isError: false });
+        emit('status', { chatId: chat.id, text: `агент: ${b.name}…` });
+      } else if (role === 'assistant' && b.type === 'text' && b.text) {
+        parent.subText = b.text.slice(-4000);
+      } else if (role === 'user' && b.type === 'tool_result') {
+        const t = findTool(parent.sub, b.tool_use_id);
+        if (t) { t.result = resultText(b.content).slice(0, 4000); t.isError = !!b.is_error; }
+      }
+    }
+    sync();
   }
 
   let finished = false;
@@ -364,6 +420,49 @@ function explainFailure(code, stderr) {
   else if (/not logged in|login|authenticat|401|invalid.*token|OAuth/i.test(stderr)) hint = 'Похоже на проблему со входом: проверь токен в меню «Токен».';
   else if (/ENOENT|not found|No such file/i.test(stderr)) hint = 'Не найден claude — проверь движок в настройках или перезапусти setup.sh.';
   return `Claude Code завершился с кодом ${code}. ${hint}\n${tail}`.trim();
+}
+
+function fmtTokens(n) { return n >= 1000 ? Math.round(n / 1000) + 'k' : String(n); }
+
+// ---------- агенты (~/.claude/agents/*.md и .claude/agents в рабочей папке) ----------
+function validAgentName(n) { return typeof n === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(n); }
+function agentDirs() {
+  const user = path.join(HOME, '.claude', 'agents');
+  const cwd = settings.cwd && fs.existsSync(settings.cwd) ? settings.cwd : HOME;
+  const proj = path.join(cwd, '.claude', 'agents');
+  return proj === user ? [['user', user]] : [['user', user], ['project', proj]];
+}
+function parseAgent(file) {
+  const txt = fs.readFileSync(file, 'utf8').replace(/\r/g, '');
+  const m = txt.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  if (!m) return null;
+  const meta = {};
+  for (const line of m[1].split('\n')) {
+    const kv = line.match(/^([A-Za-z_-]+):\s*(.*)$/);
+    if (!kv) continue;
+    let v = kv[2].trim();
+    if (v.startsWith('"')) { try { v = JSON.parse(v); } catch {} } else if (v.startsWith("'") && v.endsWith("'")) v = v.slice(1, -1);
+    meta[kv[1]] = v;
+  }
+  return { meta, body: m[2] };
+}
+function listAgents() {
+  const out = [];
+  const seen = new Set();
+  for (const [scope, dir] of agentDirs()) {
+    let files = [];
+    try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.md')); } catch {}
+    for (const f of files) {
+      try {
+        const a = parseAgent(path.join(dir, f));
+        if (!a || !validAgentName(a.meta.name || '')) continue;
+        if (seen.has(a.meta.name)) continue;
+        seen.add(a.meta.name);
+        out.push({ name: a.meta.name, description: String(a.meta.description || '').slice(0, 400), model: a.meta.model || '', tools: a.meta.tools || '', scope, prompt: a.body.trim().slice(0, 8000) });
+      } catch {}
+    }
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function resultText(c) {
@@ -641,6 +740,7 @@ const server = http.createServer(async (req, res) => {
       if (b.permissionMode !== undefined && modes.includes(b.permissionMode)) settings.permissionMode = b.permissionMode;
       if (b.model !== undefined && /^[a-zA-Z0-9._\-\[\]]{0,80}$/.test(b.model)) settings.model = b.model;
       if (b.effort !== undefined && (b.effort === '' || EFFORTS.includes(b.effort))) settings.effort = b.effort;
+      if (typeof b.autoCompact === 'boolean') settings.autoCompact = b.autoCompact;
       if (!EMBEDDED) {
         if (b.engine !== undefined && ['auto', 'proot', 'native'].includes(b.engine)) settings.engine = b.engine;
         if (b.claudePath !== undefined && typeof b.claudePath === 'string' && b.claudePath.length < 300) settings.claudePath = b.claudePath.trim() || 'claude';
@@ -656,8 +756,39 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, s);
     }
 
+    if (p === '/api/agents' && req.method === 'GET') return send(res, 200, listAgents());
+    if (p === '/api/agents' && req.method === 'POST') {
+      const b = await readBody(req);
+      const name = String(b.name || '').trim();
+      if (!validAgentName(name)) return send(res, 400, { error: 'имя агента: латиница, цифры, - и _, до 64 знаков' });
+      const description = String(b.description || '').trim().replace(/\s+/g, ' ');
+      const prompt = String(b.prompt || '').trim();
+      if (!description) return send(res, 400, { error: 'нужно описание — по нему Claude решает, когда звать агента' });
+      if (!prompt) return send(res, 400, { error: 'нужен системный промпт агента' });
+      const model = ['', 'inherit', 'opus', 'sonnet', 'haiku'].includes(b.model) ? b.model : '';
+      const tools = String(b.tools || '').trim();
+      if (tools && !/^[A-Za-z0-9_*,() .-]{1,400}$/.test(tools)) return send(res, 400, { error: 'инструменты — через запятую, например: Read, Grep, Bash' });
+      const dir = agentDirs()[0][1];
+      fs.mkdirSync(dir, { recursive: true });
+      const fm = ['---', `name: ${name}`, `description: ${JSON.stringify(description.slice(0, 1000))}`];
+      if (model) fm.push(`model: ${model}`);
+      if (tools) fm.push(`tools: ${tools}`);
+      fm.push('---', '', prompt, '');
+      fs.writeFileSync(path.join(dir, name + '.md'), fm.join('\n'));
+      return send(res, 200, listAgents());
+    }
+    let am;
+    if ((am = p.match(/^\/api\/agents\/([a-zA-Z0-9_-]+)$/)) && req.method === 'DELETE') {
+      const f = path.join(agentDirs()[0][1], am[1] + '.md');
+      if (!validAgentName(am[1]) || !fs.existsSync(f)) return send(res, 404, { error: 'агент не найден среди личных (~/.claude/agents)' });
+      fs.unlinkSync(f);
+      return send(res, 200, listAgents());
+    }
+
     if (p === '/api/chats' && req.method === 'POST') {
+      const b = await readBody(req).catch(() => ({}));
       const c = newChat();
+      if (b && b.agent && validAgentName(b.agent)) { c.agent = b.agent; saveChat(c); }
       emit('chats', listChats());
       return send(res, 200, c);
     }
@@ -669,9 +800,14 @@ const server = http.createServer(async (req, res) => {
       const action = m[2] || '';
       if (!action && req.method === 'GET') return send(res, 200, { ...c, running: runs.has(c.id) });
       if (!action && req.method === 'PATCH') {
-        const { title } = await readBody(req);
+        const { title, agent } = await readBody(req);
         if (typeof title === 'string' && title.trim()) { c.title = title.trim().slice(0, 80); saveChat(c); emit('chats', listChats()); }
-        return send(res, 200, summary(c));
+        if (agent !== undefined) {
+          if (runs.has(c.id)) return send(res, 409, { error: 'дождись конца ответа' });
+          if (agent !== '' && !validAgentName(agent)) return send(res, 400, { error: 'неверное имя агента' });
+          c.agent = agent || undefined; saveChat(c);
+        }
+        return send(res, 200, { ...summary(c), agent: c.agent || '' });
       }
       if (!action && req.method === 'DELETE') {
         stopRun(c.id);
@@ -685,6 +821,7 @@ const server = http.createServer(async (req, res) => {
         const t = String(text || '').trim();
         if (!t) return send(res, 400, { error: 'пустое сообщение' });
         if (runs.has(c.id)) return send(res, 409, { error: 'Claude ещё отвечает в этом чате' });
+        if (/^\/compact\b/.test(t) && !c.sessionId) return send(res, 400, { error: 'Сжимать нечего — в чате ещё нет разговора' });
         const eng = engineStatus();
         if (!eng.ok) return send(res, 400, { error: 'Движок не готов: ' + eng.detail });
         const e = startRun(c, t);

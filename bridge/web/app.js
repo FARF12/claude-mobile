@@ -36,6 +36,7 @@
   const S = {
     chats: [], currentId: null, chat: null, running: new Set(), pending: new Map(),
     settings: {}, token: { kind: 'none' }, engine: { ok: false }, live: '', status: '', connected: false, android: false,
+    agents: [], draftAgent: '',
   };
   const isTouch = matchMedia('(pointer: coarse)').matches;
 
@@ -84,6 +85,11 @@
       S.live += d.text;
       renderLive();
     });
+    es.addEventListener('context', (e) => {
+      const d = JSON.parse(e.data);
+      if (d.chatId !== S.currentId || !S.chat) return;
+      S.chat.context = d.context; renderCtx();
+    });
     es.addEventListener('status', (e) => { const d = JSON.parse(e.data); if (d.chatId === S.currentId) setStatus(d.text); });
     es.addEventListener('run', (e) => {
       const d = JSON.parse(e.data);
@@ -129,7 +135,7 @@
       S.currentId = id; S.chat = c; S.live = '';
       if (c.running) S.running.add(id);
       localStorage.setItem('cm_last', id);
-      renderMessages(true); renderTitle(); renderChats(); renderSend();
+      renderMessages(true); renderTitle(); renderChats(); renderSend(); renderCtx(); renderAgentBar();
     } catch (e) {
       if (!quiet) toast(e.message);
       if (S.currentId === id) { S.currentId = null; S.chat = null; renderMessages(true); renderTitle(); }
@@ -138,29 +144,29 @@
   function newChatView() {
     S.currentId = null; S.chat = null; S.live = ''; setStatus('');
     localStorage.removeItem('cm_last');
-    renderMessages(true); renderTitle(); renderChats(); renderSend();
+    renderMessages(true); renderTitle(); renderChats(); renderSend(); renderCtx(); renderAgentBar();
     closeSide();
     if (!isTouch) $('#input').focus();
   }
 
-  async function send() {
+  async function send(raw) {
     const input = $('#input');
-    const text = input.value.trim();
+    const text = raw || input.value.trim();
     if (!text) return;
     if (S.currentId && S.running.has(S.currentId)) return;
     try {
       if (!S.currentId) {
-        const c = await api('POST', '/api/chats');
-        S.currentId = c.id; S.chat = c; localStorage.setItem('cm_last', c.id);
+        const c = await api('POST', '/api/chats', { agent: S.draftAgent || undefined });
+        S.currentId = c.id; S.chat = c; S.draftAgent = ''; localStorage.setItem('cm_last', c.id);
         upsertChat({ id: c.id, title: c.title, updated: c.updated });
       }
-      input.value = ''; autosize();
+      if (!raw) { input.value = ''; autosize(); }
       S.running.add(S.currentId); renderSend();
       setStatus('запускаю Claude Code…');
       await api('POST', `/api/chats/${S.currentId}/send`, { text });
     } catch (e) {
       S.running.delete(S.currentId); renderSend(); setStatus('');
-      input.value = text; autosize();
+      if (!raw) { input.value = text; autosize(); }
       toast(e.message, 4500);
     }
   }
@@ -228,11 +234,24 @@
     if (input && input.file_path && typeof input.old_string === 'string') return `${input.file_path}\n\n− ${input.old_string}\n+ ${input.new_string}`;
     return JSON.stringify(input, null, 2);
   }
+  function toolState(b, running) {
+    return b.result == null ? (running ? '<span class="tstate run"></span>' : '<span class="tstate"></span>') : b.isError ? `<span class="tstate err">${ICON_ERR}</span>` : `<span class="tstate ok">${ICON_OK}</span>`;
+  }
+  const isAgentTool = (n) => n === 'Task' || n === 'Agent';
   function renderTool(b, running) {
-    const state = b.result == null ? (running ? '<span class="tstate run"></span>' : '<span class="tstate"></span>') : b.isError ? `<span class="tstate err">${ICON_ERR}</span>` : `<span class="tstate ok">${ICON_OK}</span>`;
+    const state = toolState(b, running);
     const result = b.result == null ? '' : `<div class="lbl">Результат</div><pre class="${b.isError ? 'err' : ''}">${esc(b.result.length > 6000 ? b.result.slice(0, 6000) + '\n…' : b.result) || '(пусто)'}</pre>`;
-    return `<details class="tool" data-tool="${esc(b.id || '')}"><summary>${state}<span class="tname">${esc(toolName(b.name))}</span><span class="targ">${esc(toolArg(b.name, b.input).split('\n')[0])}</span></summary>` +
-      `<div class="tbody"><div class="lbl">Вход</div><pre>${esc(toolInputText(b.name, b.input))}</pre>${result}</div></details>`;
+    const agent = isAgentTool(b.name);
+    const name = agent ? 'агент' + (b.input && b.input.subagent_type ? ' ' + b.input.subagent_type : '') : toolName(b.name);
+    const subs = b.sub || [];
+    let subHtml = '';
+    if (subs.length) {
+      const shown = subs.slice(-8);
+      subHtml = `<div class="subs">${subs.length > shown.length ? `<div class="srow muted">+${subs.length - shown.length} шагов раньше</div>` : ''}` +
+        shown.map((x) => `<div class="srow">${toolState(x, running && b.result == null)}<span class="tname">${esc(toolName(x.name))}</span><span class="targ">${esc(toolArg(x.name, x.input).split('\n')[0])}</span></div>`).join('') + '</div>';
+    }
+    return `<details class="tool" data-tool="${esc(b.id || '')}"><summary>${state}<span class="tname">${esc(name)}</span><span class="targ">${esc(toolArg(b.name, b.input).split('\n')[0])}${subs.length ? ' · ' + subs.length + ' шаг.' : ''}</span></summary>` +
+      `<div class="tbody"><div class="lbl">Вход</div><pre>${esc(toolInputText(b.name, b.input))}</pre>${result}</div></details>${subHtml}`;
   }
   function renderPerm(p) {
     const arg = toolInputText(p.tool, p.input);
@@ -246,6 +265,7 @@
       else if (b.type === 'tool') h += renderTool(b, running && isLast);
       else if (b.type === 'thinking') h += `<details class="thinking"><summary>Размышления</summary><div>${esc(b.text)}</div></details>`;
       else if (b.type === 'error') h += `<div class="errblock">${esc(b.text)}</div>`;
+      else if (b.type === 'note') h += `<div class="note">${esc(b.text)}</div>`;
     }
     if (isLast && running) h += `<div class="md live ${S.live ? '' : 'live-cursor'}" id="live">${S.live ? render(S.live) : ''}</div>`;
     if (m.done && m.done.ok) {
@@ -303,10 +323,98 @@
     return h < 5 ? 'Доброй ночи' : h < 12 ? 'Доброе утро' : h < 18 ? 'Добрый день' : 'Добрый вечер';
   }
 
+  // ---------- контекст ----------
+  const fmtK = (n) => (n >= 1000 ? Math.round(n / 1000) + 'k' : String(n || 0));
+  function renderCtx() {
+    const pill = $('#ctxPill');
+    const c = S.chat && S.chat.context;
+    if (!c) { pill.hidden = true; return; }
+    pill.hidden = false;
+    const pct = c.used == null ? 0 : Math.min(100, Math.round((c.used / (c.window || 200000)) * 100));
+    $('#ctxText').textContent = c.used == null ? (c.compacted ? 'сжат' : '—') : pct + '%';
+    $('#ctxRing').style.strokeDasharray = `${(47.12 * pct) / 100} 47.12`;
+    pill.className = 'ctx-pill' + (pct >= 80 ? ' high' : pct >= 55 ? ' mid' : '');
+  }
+  function compact(extra) {
+    if (!S.chat || !(S.chat.messages || []).length) return toast('Сжимать нечего — разговора ещё не было');
+    if (S.running.has(S.currentId)) return toast('Дождись конца ответа');
+    send('/compact' + (extra ? ' ' + extra : ''));
+  }
+  $('#ctxPill').onclick = () => {
+    const c = (S.chat && S.chat.context) || {};
+    const pct = c.used == null ? 0 : Math.min(100, Math.round((c.used / (c.window || 200000)) * 100));
+    const auto = S.settings.autoCompact !== false;
+    const info = c.used == null
+      ? (c.compacted ? 'Контекст только что сжат — размер будет виден после следующего ответа' : 'Размер контекста появится после первого ответа')
+      : `Контекст: <b>${fmtK(c.used)}</b> из ${fmtK(c.window || 200000)} токенов (${pct}%)<div class="bar"><i style="width:${pct}%"></i></div>`;
+    openMenu($('#ctxPill'), [
+      { info },
+      { id: 'compact', label: 'Сжать сейчас', hint: '/compact — Claude перескажет историю коротко' },
+      { id: 'compactWith', label: 'Сжать с указанием…', hint: 'например: «сохрани всё про сборку APK»' },
+      '-',
+      { id: 'auto', label: 'Автосжатие: ' + (auto ? 'включено' : 'выключено'), sel: auto,
+        hint: auto ? 'Claude Code сам сожмёт историю, когда она почти заполнит окно' : 'Когда окно заполнится, ответ упадёт с ошибкой — жми «Сжать» сам' },
+    ], async (it) => {
+      if (it.id === 'compact') compact();
+      else if (it.id === 'compactWith') { const t = prompt('Что важно сохранить при сжатии?'); if (t != null) compact(t.trim()); }
+      else if (it.id === 'auto') {
+        try { const st = await api('POST', '/api/settings', { autoCompact: !auto }); S.settings = st.settings; toast('Автосжатие ' + (!auto ? 'включено' : 'выключено')); } catch (e) { toast(e.message); }
+      }
+    });
+  };
+
+  // ---------- агенты ----------
+  async function loadAgents() {
+    try { S.agents = await api('GET', '/api/agents'); } catch (e) { toast(e.message); }
+    renderAgents();
+  }
+  function currentAgent() { return S.chat ? S.chat.agent || '' : S.draftAgent; }
+  function renderAgents() {
+    const box = $('#agentList');
+    if (!S.agents.length) { box.innerHTML = '<div class="empty">Агентов пока нет. Создай первого ниже — или попроси Claude в чате: «создай агента, который…».</div>'; return; }
+    const canSet = !(S.currentId && S.running.has(S.currentId));
+    box.innerHTML = S.agents.map((a) => `<div class="agent-card"><div class="an">${esc(a.name)}<small>${a.scope === 'project' ? 'проект' : 'личный'}${a.model ? ' · ' + esc(a.model) : ''}${currentAgent() === a.name ? ' · в этом чате' : ''}</small></div>` +
+      `<div class="ad">${esc(a.description || '')}</div><div class="ab">` +
+      `<button class="btn small primary" data-agrun="${esc(a.name)}">Новый чат</button>` +
+      (S.chat && canSet && currentAgent() !== a.name ? `<button class="btn small" data-agset="${esc(a.name)}">В этот чат</button>` : '') +
+      (a.scope === 'user' ? `<button class="btn small danger ghost" data-agdel="${esc(a.name)}">Удалить</button>` : '') +
+      '</div></div>').join('');
+  }
+  function renderAgentBar() {
+    const a = currentAgent();
+    $('#agentBar').hidden = !a;
+    $('#agentBarName').textContent = a;
+  }
+  async function setChatAgent(name) {
+    if (!S.chat) { S.draftAgent = name; renderAgentBar(); return; }
+    try { await api('PATCH', '/api/chats/' + S.chat.id, { agent: name }); S.chat.agent = name; renderAgentBar(); } catch (e) { toast(e.message); }
+  }
+  $('#agentList').onclick = async (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.agrun) { newChatView(); S.draftAgent = b.dataset.agrun; renderAgentBar(); closeSheets(); toast('Новый чат с агентом ' + b.dataset.agrun); if (!isTouch) $('#input').focus(); }
+    else if (b.dataset.agset) { await setChatAgent(b.dataset.agset); closeSheets(); toast('Дальше в этом чате отвечает ' + b.dataset.agset); }
+    else if (b.dataset.agdel) {
+      if (!confirm('Удалить агента ' + b.dataset.agdel + '?')) return;
+      try { S.agents = await api('DELETE', '/api/agents/' + b.dataset.agdel); renderAgents(); } catch (err) { toast(err.message); }
+    }
+  };
+  $('#agSave').onclick = async () => {
+    try {
+      S.agents = await api('POST', '/api/agents', { name: $('#agName').value.trim(), description: $('#agDesc').value.trim(), model: $('#agModel').value, tools: $('#agTools').value.trim(), prompt: $('#agPrompt').value.trim() });
+      ['#agName', '#agDesc', '#agTools', '#agPrompt'].forEach((x) => ($(x).value = ''));
+      $('#agentFormBox').open = false;
+      renderAgents(); toast('Агент сохранён');
+    } catch (e) { toast(e.message, 4000); }
+  };
+  $('#agentBarOff').onclick = () => setChatAgent('');
+  $('#agentsTop').onclick = () => openSheet('#agentsSheet');
+  $('#openAgents').onclick = () => openSheet('#agentsSheet');
+
   // ---------- меню и листы ----------
   function openMenu(anchor, items, onPick) {
     const menu = $('#popMenu');
-    menu.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : `<button data-i="${i}" class="${it.sel ? 'sel' : ''} ${it.danger ? 'danger' : ''}">${esc(it.label)}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</button>`).join('');
+    menu.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : it.info ? `<div class="info">${it.info}</div>` : `<button data-i="${i}" class="${it.sel ? 'sel' : ''} ${it.danger ? 'danger' : ''}">${esc(it.label)}${it.hint ? `<small>${esc(it.hint)}</small>` : ''}</button>`).join('');
     menu.hidden = false;
     const r = anchor.getBoundingClientRect();
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
@@ -331,6 +439,7 @@
     $(id).hidden = false;
     if (id === '#tokenSheet') fillToken();
     if (id === '#settingsSheet') fillSettings();
+    if (id === '#agentsSheet') loadAgents();
   }
   function closeSheets() {
     $('#sheetScrim').hidden = true;
@@ -417,6 +526,7 @@
     if (!S.chat) return;
     openMenu($('#chatTitle'), [
       { id: 'rename', label: 'Переименовать' },
+      { id: 'agent', label: 'Агент: ' + (S.chat.agent || 'нет'), hint: 'Выбрать, кто отвечает в этом чате' },
       { id: 'copy', label: 'Копировать ID сессии', hint: S.chat.sessionId ? S.chat.sessionId.slice(0, 18) + '…' : 'ещё нет' },
       '-',
       { id: 'delete', label: 'Удалить чат', danger: true },
@@ -424,6 +534,8 @@
       if (it.id === 'rename') {
         const t = prompt('Название чата', S.chat.title);
         if (t && t.trim()) { await api('PATCH', '/api/chats/' + S.chat.id, { title: t.trim() }); S.chat.title = t.trim(); renderTitle(); }
+      } else if (it.id === 'agent') {
+        openSheet('#agentsSheet');
       } else if (it.id === 'copy' && S.chat.sessionId) {
         writeClipboard(S.chat.sessionId).then(() => toast('Скопировано'), () => {});
       } else if (it.id === 'delete') {
@@ -445,6 +557,7 @@
   });
 
   $('#sendBtn').onclick = () => (S.currentId && S.running.has(S.currentId) ? stop() : send());
+  // /compact, набранный руками, тоже работает — это обычная команда Claude Code
   $('#input').addEventListener('input', autosize);
   $('#input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !isTouch) { e.preventDefault(); send(); }
